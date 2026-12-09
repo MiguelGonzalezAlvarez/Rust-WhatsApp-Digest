@@ -1,6 +1,6 @@
 # Rust-WhatsApp-Digest 🦀📩
 
-Aplicación ligera en **Rust** que funciona en segundo plano para vigilar tus grupos de WhatsApp, filtrar ruido localmente (**0 tokens** en días tranquilos), detectar encuestas nativas automáticamente y avisarte (**push gratis con `ntfy.sh` sin configurar nada** o por email SMTP) **solo cuando haya una cena, quedada o algo importante que encaje con tu criterio**.
+Aplicación ligera en **Rust** que funciona en segundo plano para vigilar tus grupos de WhatsApp, filtrar ruido localmente (**0 tokens** en días tranquilos), detectar encuestas nativas automáticamente y avisarte por **email gratis con Resend (3.000/mes por defecto)** o notificaciones push con `ntfy.sh` **solo cuando haya una cena, quedada o algo importante que encaje con tu criterio**.
 
 Diseñada como un proyecto open-source operado bajo el enfoque de **AI Software Factory** (ciclo de 6 etapas, contexto compartido, revisión independiente e infraestructura de aprendizaje continuo).
 
@@ -8,9 +8,9 @@ Diseñada como un proyecto open-source operado bajo el enfoque de **AI Software 
 
 ## ✨ Características Principales
 
-- **Notificaciones listas en 10 segundos (`ntfy.sh` gratis por defecto):** No necesitas contraseñas ni cuentas. Cada instalación genera automáticamente un topic privado (`rwd-...`) en [`ntfy.sh`](https://ntfy.sh/) para recibir alertas push al instante en móvil o PC.
-- **Email SMTP opcional con presets gratuitos:** Si prefieres correo electrónico (o **Ambos**: push + email), incluye botones de 1 clic para **Brevo** (300 emails/día gratis), **Resend** (3.000/mes gratis), **Gmail** (App Password) o cualquier servidor SMTP personalizado.
-- **Flujo en 4 pasos:** Añade un grupo y qué quieres detectar → escanea el QR de WhatsApp → elige push `ntfy.sh` o email SMTP e IA → simula una encuesta real o deja el repaso diario automático.
+- **Email gratis con Resend por defecto (3.000 emails/mes sin tarjeta):** Al abrir la app, un asistente guiado de **Paso 1** te muestra cómo crear tu cuenta gratuita en [`resend.com`](https://resend.com), generar tu API Key (`re_...`) y conectarla en 1 clic con `smtp.resend.com` y `onboarding@resend.dev` ya preconfigurados.
+- **Alternativas integradas en 1 clic:** Si prefieres no registrar cuenta, puedes cambiar a notificaciones push gratis con [`ntfy.sh`](https://ntfy.sh/) (topic privado `rwd-...` autogenerado), combinar **Ambos** (email + push), o usar presets de **Brevo** (300/día gratis), **Gmail** (App Password) o cualquier servidor SMTP personalizado.
+- **Flujo en 4 pasos:** Conecta tu API Key gratuita de Resend (o cambia a `ntfy.sh`) → añade un grupo y qué quieres detectar → escanea el QR de WhatsApp → simula una encuesta real o deja el repaso diario automático.
 - **Consumo mínimo de tokens (Zero-Token Pre-Filter):**
   - Los días sin actividad o solo con ruido (*"jaja"*, *"ok"*, stickers, emojis) terminan en local con **0 tokens**.
   - Las **encuestas nativas de WhatsApp** se detectan directamente por protocolo sin gastar IA.
@@ -47,21 +47,23 @@ Rust-WhatsApp-Digest/
 cargo run --release --bin whatsapp-digest
 ```
 Se abrirá automáticamente el panel en `http://127.0.0.1:3742`:
-1. Añade tus grupos (con los accesos rápidos o escribiendo el nombre exacto) y qué quieres que detecte. El correo destino es **opcional** si usas las notificaciones push gratuitas de `ntfy.sh`.
-2. Escanea el QR desde **WhatsApp → Dispositivos vinculados**.
-3. En **Paso 3 (Notificaciones e IA)**, abre tu enlace privado `https://ntfy.sh/<tu-topic>` en el móvil o navegador y pulsa **Probar notificación ahora** — o elige **Email SMTP** (con presets de 1 clic para Brevo, Resend o Gmail) o **Ambos**.
-4. Verifica el flujo en un clic con los botones de **Simular encuesta** o **Ejecutar repaso de últimas 24h**.
+1. **Paso 1 — Conecta tu API Key gratuita de Resend:** entra en [`https://resend.com`](https://resend.com), crea una cuenta gratuita (3.000 emails/mes sin tarjeta, con el mismo correo donde quieras recibir los avisos), genera una clave en **API Keys → Create API Key** (*Sending access*, empieza por `re_...`), pégala y pulsa **Guardar API Key y continuar**. (Si prefieres no registrarte, pulsa el botón secundario para usar **ntfy.sh** gratis).
+2. **Paso 2 — Añade tus grupos:** usa los accesos rápidos o escribe el nombre exacto del grupo, tu correo destino y qué quieres que detecte.
+3. **Paso 3 — Vincula WhatsApp:** escanea el QR desde **WhatsApp → Dispositivos vinculados**.
+4. **Paso 4 — Ajustes avanzados y pruebas:** verifica el flujo en un clic con **Probar envío de email**, **Simular encuesta** (0 tokens) o **Ejecutar repaso de últimas 24h**.
 
-### ⚡ Prueba tu primera notificación en 30 segundos (cero contraseñas)
-1. **Abre tu canal privado `ntfy.sh` (Paso 3):** la app genera automáticamente un topic único (`rwd-...`) al iniciar. Haz clic en el enlace `https://ntfy.sh/<tu-topic>` (en tu navegador o en la app móvil gratuita de `ntfy`) y pulsa **Probar notificación ahora**.
-2. **Simula una encuesta real (Paso 4):** añade un grupo en el Paso 1 (sin necesidad de escribir correo) y pulsa **Simular encuesta (solo vista)** para comprobar la detección a **0 tokens**, o **Simular encuesta y enviar alerta real** para recibir el aviso de prueba al instante.
+### ⚡ Configurar Resend en 1 minuto (por defecto)
+1. Crea tu cuenta gratuita en [`https://resend.com`](https://resend.com) usando el mismo correo electrónico en el que quieres recibir los avisos.
+2. Abre **API Keys → Create API Key** (permiso *Sending access*) y copia tu clave `re_...`.
+3. Pégala en la tarjeta de **Paso 1** al abrir `http://127.0.0.1:3742` y pulsa **Guardar API Key y continuar**. La app preconfigura automáticamente `smtp.resend.com:587`, usuario `resend` y remitente `onboarding@resend.dev`.
+4. Añade un grupo en el **Paso 2** y pulsa **Simular encuesta y enviar alerta real** en el **Paso 4** para recibir tu primer email de prueba a **0 tokens**.
 
-### 📧 ¿Prefieres recibirlo por Email (gratis)?
-En el **Paso 3**, cambia el canal a **Email gratuito (Brevo / Resend) o Gmail SMTP** (o **Ambos**) y usa uno de los presets de 1 clic:
+### 🔔 ¿Prefieres push gratis sin registro (`ntfy.sh`) u otro proveedor SMTP?
+En el **Paso 1** (o en **Paso 4 → Ajustes avanzados**) puedes cambiar de canal en cualquier momento:
+- **Push gratis (`ntfy.sh`, sin registro):** cada instalación genera automáticamente un topic privado (`rwd-...`). Abre el enlace `https://ntfy.sh/<tu-topic>` en tu móvil o navegador y el correo destino pasará a ser opcional.
 - **Brevo (300 emails/día gratis):** `smtp-relay.brevo.com`, puerto `587`.
-- **Resend (3.000/mes gratis):** `smtp.resend.com`, puerto `587`, usuario `resend`.
 - **Gmail (Contraseña de aplicación):** `smtp.gmail.com`, puerto `587` (crea una clave de 16 letras en `myaccount.google.com/apppasswords`).
-- **SMTP personalizado:** cualquier servidor compatible con STARTTLS.
+- **SMTP personalizado o Ambos (Email + Push ntfy):** configurable desde el desplegable de canal.
 
 ### Modo demonio silencioso (sin abrir navegador)
 ```bash

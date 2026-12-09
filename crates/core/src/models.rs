@@ -49,8 +49,8 @@ pub struct StoredMessage {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationChannel {
-    #[default]
     Ntfy,
+    #[default]
     Email,
     Both,
 }
@@ -66,9 +66,9 @@ impl NotificationChannel {
 
     pub fn from_db_str(raw: &str) -> Self {
         match raw.trim() {
-            "email" => Self::Email,
+            "ntfy" => Self::Ntfy,
             "both" => Self::Both,
-            _ => Self::Ntfy,
+            _ => Self::Email,
         }
     }
 }
@@ -132,14 +132,14 @@ impl std::fmt::Debug for AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            notification_channel: NotificationChannel::Ntfy,
+            notification_channel: NotificationChannel::Email,
             ntfy_server_url: default_ntfy_server_url(),
             ntfy_topic: generate_ntfy_topic(),
-            smtp_host: "smtp.gmail.com".to_string(),
+            smtp_host: "smtp.resend.com".to_string(),
             smtp_port: 587,
-            smtp_username: String::new(),
+            smtp_username: "resend".to_string(),
             smtp_password: String::new(),
-            smtp_from: String::new(),
+            smtp_from: "onboarding@resend.dev".to_string(),
             llm_provider: LlmProviderKind::GeminiFlash,
             llm_api_key: String::new(),
             llm_model: "gemini-2.5-flash".to_string(),

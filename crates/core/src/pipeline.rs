@@ -460,22 +460,22 @@ mod tests {
         let multi = Arc::new(MultiNotifier::with_notifiers(ntfy.clone(), smtp.clone()));
         let pipeline = DigestPipeline::new(storage.clone(), Arc::new(SmartAnalyzer::new()), multi);
 
-        // Default channel is Ntfy -> works with no recipient email
-        let test_msg = pipeline.send_test_notification(None).await?;
-        assert!(test_msg.contains("Notificación push enviada a ntfy.sh/rwd-"));
-        let sim = pipeline.simulate_poll_and_run(&rule.id, true).await?;
-        assert!(sim.email_sent);
-        assert_eq!(ntfy.digests.load(Ordering::SeqCst), 1);
-        assert_eq!(smtp.digests.load(Ordering::SeqCst), 0);
-
-        // Switch to Email -> dispatches only to SMTP
-        let mut settings = storage.get_settings()?;
-        settings.notification_channel = NotificationChannel::Email;
-        storage.save_settings(&settings)?;
+        // Default channel is Email (Resend) -> dispatches to SMTP
         let test_msg = pipeline
             .send_test_notification(Some("aroukig@gmail.com"))
             .await?;
         assert_eq!(test_msg, "Email enviado a aroukig@gmail.com");
+        let sim = pipeline.simulate_poll_and_run(&rule.id, true).await?;
+        assert!(sim.email_sent);
+        assert_eq!(ntfy.digests.load(Ordering::SeqCst), 0);
+        assert_eq!(smtp.digests.load(Ordering::SeqCst), 1);
+
+        // Switch to Ntfy -> works with no recipient email and dispatches only to ntfy
+        let mut settings = storage.get_settings()?;
+        settings.notification_channel = NotificationChannel::Ntfy;
+        storage.save_settings(&settings)?;
+        let test_msg = pipeline.send_test_notification(None).await?;
+        assert!(test_msg.contains("Notificación push enviada a ntfy.sh/rwd-"));
         pipeline.simulate_poll_and_run(&rule.id, true).await?;
         assert_eq!(ntfy.digests.load(Ordering::SeqCst), 1);
         assert_eq!(smtp.digests.load(Ordering::SeqCst), 1);

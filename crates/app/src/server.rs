@@ -62,6 +62,13 @@ fn default_true() -> bool {
 }
 
 #[derive(Deserialize)]
+struct ResendSetupPayload {
+    api_key: String,
+    #[serde(default)]
+    from_email: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct UpdateSettingsPayload {
     #[serde(default)]
     notification_channel: Option<NotificationChannel>,
@@ -105,6 +112,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/rules/{id}/run", post(run_rule))
         .route("/api/rules/{id}/simulate", post(simulate_rule))
         .route("/api/settings", get(get_settings).put(update_settings))
+        .route("/api/settings/resend-setup", post(setup_resend))
         .route("/api/settings/test-email", post(send_test_email))
         .route(
             "/api/settings/test-notification",
@@ -249,6 +257,43 @@ async fn update_settings(
         llm_model: payload.llm_model.trim().to_string(),
         llm_base_url: payload.llm_base_url.trim().to_string(),
     };
+    state
+        .storage
+        .save_settings(&updated)
+        .map_err(internal_error)?;
+    Ok(Json(PublicSettings::from(&updated)))
+}
+
+async fn setup_resend(
+    State(state): State<AppState>,
+    Json(payload): Json<ResendSetupPayload>,
+) -> Result<Json<PublicSettings>, (StatusCode, Json<ApiError>)> {
+    let api_key = payload.api_key.trim();
+    if api_key.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiError {
+                error: "Debes pegar tu API Key de Resend (empieza por re_...).".to_string(),
+            }),
+        ));
+    }
+
+    let from_email = payload
+        .from_email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("onboarding@resend.dev")
+        .to_string();
+
+    let mut updated = state.storage.get_settings().map_err(internal_error)?;
+    updated.notification_channel = NotificationChannel::Email;
+    updated.smtp_host = "smtp.resend.com".to_string();
+    updated.smtp_port = 587;
+    updated.smtp_username = "resend".to_string();
+    updated.smtp_password = api_key.to_string();
+    updated.smtp_from = from_email;
+
     state
         .storage
         .save_settings(&updated)
@@ -667,10 +712,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn default_ntfy_settings_rule_without_email_and_test_notification() {
+    async fn default_resend_settings_setup_endpoint_and_ntfy_fallback() {
         let (app, notifier) = test_app();
 
-        // Default GET /api/settings returns notification_channel == "ntfy" with stable auto-generated rwd-* topic
+        // Default GET /api/settings returns Resend email defaults + stable auto-generated rwd-* ntfy topic
         let get1 = app
             .clone()
             .oneshot(
@@ -683,7 +728,12 @@ mod tests {
             .unwrap();
         assert_eq!(get1.status(), StatusCode::OK);
         let s1: Value = serde_json::from_str(&read_body_string(get1).await).unwrap();
-        assert_eq!(s1["notification_channel"], "ntfy");
+        assert_eq!(s1["notification_channel"], "email");
+        assert_eq!(s1["smtp_host"], "smtp.resend.com");
+        assert_eq!(s1["smtp_port"], 587);
+        assert_eq!(s1["smtp_username"], "resend");
+        assert_eq!(s1["smtp_from"], "onboarding@resend.dev");
+        assert_eq!(s1["has_smtp_password"], false);
         assert_eq!(s1["ntfy_server_url"], "https://ntfy.sh");
         let topic1 = s1["ntfy_topic"].as_str().unwrap().to_string();
         assert!(topic1.starts_with("rwd-"), "topic was {topic1}");
@@ -704,7 +754,105 @@ mod tests {
         let s2: Value = serde_json::from_str(&read_body_string(get2).await).unwrap();
         assert_eq!(s2["ntfy_topic"], topic1);
 
-        // Creating a rule WITHOUT recipient_email succeeds in default ntfy mode
+        // In default email mode, creating a rule without recipient_email is rejected
+        let rejected_email = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/rules")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "group_name": "Familia",
+                            "recipient_email": "  ",
+                            "tracking_description": "Comidas"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected_email.status(), StatusCode::BAD_REQUEST);
+
+        // POST /api/settings/resend-setup rejects empty API key with 400
+        let empty_key = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/settings/resend-setup")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "api_key": "   " }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_key.status(), StatusCode::BAD_REQUEST);
+
+        // POST /api/settings/resend-setup saves Resend config, defaults from_email, and masks the key
+        let resend_key = "re_test_super_secret_key_987654";
+        let setup_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/settings/resend-setup")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "api_key": resend_key }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(setup_res.status(), StatusCode::OK);
+        let setup_raw = read_body_string(setup_res).await;
+        assert!(!setup_raw.contains(resend_key));
+        let setup_json: Value = serde_json::from_str(&setup_raw).unwrap();
+        assert_eq!(setup_json["notification_channel"], "email");
+        assert_eq!(setup_json["smtp_host"], "smtp.resend.com");
+        assert_eq!(setup_json["smtp_port"], 587);
+        assert_eq!(setup_json["smtp_username"], "resend");
+        assert_eq!(setup_json["smtp_from"], "onboarding@resend.dev");
+        assert_eq!(setup_json["has_smtp_password"], true);
+        assert!(setup_json.get("smtp_password").is_none());
+
+        // Switching to ntfy via PUT /api/settings preserves the topic and allows rules without recipient_email
+        let put_ntfy = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "notification_channel": "ntfy",
+                            "ntfy_server_url": "https://ntfy.sh",
+                            "ntfy_topic": "   ",
+                            "smtp_host": "smtp.resend.com",
+                            "smtp_port": 587,
+                            "smtp_username": "resend",
+                            "smtp_password": null,
+                            "smtp_from": "onboarding@resend.dev",
+                            "llm_provider": "polls_only",
+                            "llm_api_key": null,
+                            "llm_model": "gemini-2.5-flash",
+                            "llm_base_url": "http://127.0.0.1:11434/v1"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_ntfy.status(), StatusCode::OK);
+        let put_json: Value = serde_json::from_str(&read_body_string(put_ntfy).await).unwrap();
+        assert_eq!(put_json["notification_channel"], "ntfy");
+        assert_eq!(put_json["ntfy_topic"], topic1);
+        assert_eq!(put_json["has_smtp_password"], true);
+
+        // Creating a rule WITHOUT recipient_email succeeds in ntfy mode
         let create_no_email = app
             .clone()
             .oneshot(
@@ -730,7 +878,6 @@ mod tests {
 
         // POST /api/settings/test-notification works without a recipient in ntfy mode
         let notif_res = app
-            .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
@@ -746,63 +893,5 @@ mod tests {
         assert_eq!(notif_json["ok"], true);
         assert!(notif_json["message"].as_str().unwrap().contains(&topic1));
         assert_eq!(notifier.test_notif_calls.load(Ordering::SeqCst), 1);
-
-        // PUT /api/settings with blank ntfy_topic preserves existing topic and switches to email
-        let put_email = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::PUT)
-                    .uri("/api/settings")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({
-                            "notification_channel": "email",
-                            "ntfy_server_url": "https://ntfy.sh",
-                            "ntfy_topic": "   ",
-                            "smtp_host": "smtp-relay.brevo.com",
-                            "smtp_port": 587,
-                            "smtp_username": "user@brevo.com",
-                            "smtp_password": "secret-brevo-password",
-                            "smtp_from": "alerts@example.com",
-                            "llm_provider": "polls_only",
-                            "llm_api_key": null,
-                            "llm_model": "gemini-2.5-flash",
-                            "llm_base_url": "http://127.0.0.1:11434/v1"
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(put_email.status(), StatusCode::OK);
-        let put_raw = read_body_string(put_email).await;
-        assert!(!put_raw.contains("secret-brevo-password"));
-        let put_json: Value = serde_json::from_str(&put_raw).unwrap();
-        assert_eq!(put_json["notification_channel"], "email");
-        assert_eq!(put_json["ntfy_topic"], topic1);
-        assert_eq!(put_json["has_smtp_password"], true);
-
-        // Now that channel is "email", creating a rule without recipient_email is rejected
-        let rejected = app
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/api/rules")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({
-                            "group_name": "Familia",
-                            "recipient_email": "  ",
-                            "tracking_description": "Comidas"
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
     }
 }

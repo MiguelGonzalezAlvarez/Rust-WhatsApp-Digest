@@ -29,3 +29,12 @@
   2. Dispatch notifications through `MultiNotifier` supporting `ntfy`, `email`, or `both`, and make `recipient_email` optional when creating rules in `ntfy` mode.
   3. Keep full SMTP support with 1-click UI presets for free tiers (Brevo, Resend, Gmail App Password, custom) and optional `RWD_SMTP_*` environment variable fallbacks for headless/24x7 server deployments.
 - **Consequences**: First-run time-to-alert drops to seconds with zero credential setup, while power users and cloud deployments retain full email and dual-channel delivery.
+
+## ADR-005: Resend-First Onboarding Flow
+- **Status**: Accepted (supersedes the default channel in ADR-004 while retaining `ntfy.sh` and all SMTP presets)
+- **Context**: Most users expect daily digests in their email inbox out-of-the-box, and Resend's free tier (3,000 emails/month, no credit card, pre-verified `onboarding@resend.dev` sender for self-delivery) provides a low-friction email setup when paired with guided instructions.
+- **Decision**:
+  1. Default `NotificationChannel` and SQLite `app_settings.notification_channel` to `email` with Resend SMTP defaults (`smtp.resend.com:587`, username `resend`, from `onboarding@resend.dev`), while preserving the auto-generated `rwd-<12hex>` `ntfy.sh` topic for seamless channel switching.
+  2. Expose `POST /api/settings/resend-setup` accepting `{"api_key": "re_...", "from_email": optional}` to configure Resend in one step and return masked `PublicSettings` without ever echoing the plaintext key.
+  3. Surface a prominent Spanish **Paso 1** onboarding card at the top of `ui.html` walking the user through creating a Resend API key, with a one-click secondary option to switch to `ntfy.sh` push notifications without registration; once configured, collapse Step 1 into a compact green status banner and reveal Steps 2–4.
+- **Consequences**: Email delivery is ready in under a minute with Resend's free tier, while `ntfy.sh`, Brevo, Gmail, custom SMTP, and `RWD_SMTP_*` env fallbacks remain first-class options.

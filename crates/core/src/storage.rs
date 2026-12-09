@@ -84,7 +84,7 @@ impl Storage {
 
             CREATE TABLE IF NOT EXISTS app_settings (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
-                notification_channel TEXT NOT NULL DEFAULT 'ntfy',
+                notification_channel TEXT NOT NULL DEFAULT 'email',
                 ntfy_server_url TEXT NOT NULL DEFAULT 'https://ntfy.sh',
                 ntfy_topic TEXT NOT NULL DEFAULT '',
                 smtp_host TEXT NOT NULL,
@@ -136,7 +136,7 @@ impl Storage {
         let migrations = [
             (
                 "notification_channel",
-                "ALTER TABLE app_settings ADD COLUMN notification_channel TEXT NOT NULL DEFAULT 'ntfy'",
+                "ALTER TABLE app_settings ADD COLUMN notification_channel TEXT NOT NULL DEFAULT 'email'",
             ),
             (
                 "ntfy_server_url",
@@ -482,8 +482,7 @@ impl Storage {
     }
 
     fn apply_smtp_env_fallbacks(settings: &mut AppSettings) {
-        let db_has_no_smtp_creds =
-            settings.smtp_username.trim().is_empty() && settings.smtp_password.is_empty();
+        let db_has_no_smtp_creds = settings.smtp_password.is_empty();
 
         if (settings.smtp_host.trim().is_empty() || db_has_no_smtp_creds)
             && let Ok(val) = std::env::var("RWD_SMTP_HOST")
@@ -498,7 +497,7 @@ impl Storage {
         {
             settings.smtp_port = port;
         }
-        if settings.smtp_username.trim().is_empty()
+        if (settings.smtp_username.trim().is_empty() || db_has_no_smtp_creds)
             && let Ok(val) = std::env::var("RWD_SMTP_USERNAME")
             && !val.trim().is_empty()
         {
@@ -510,7 +509,7 @@ impl Storage {
         {
             settings.smtp_password = val;
         }
-        if settings.smtp_from.trim().is_empty()
+        if (settings.smtp_from.trim().is_empty() || db_has_no_smtp_creds)
             && let Ok(val) = std::env::var("RWD_SMTP_FROM")
             && !val.trim().is_empty()
         {
@@ -686,14 +685,19 @@ mod tests {
     }
 
     #[test]
-    fn default_settings_auto_generate_and_persist_stable_ntfy_topic() -> Result<()> {
+    fn default_settings_use_resend_email_and_persist_stable_ntfy_topic() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db_path = dir.path().join("settings.db");
 
         let first_topic = {
             let store = Storage::open(&db_path)?;
             let first = store.get_settings()?;
-            assert_eq!(first.notification_channel, NotificationChannel::Ntfy);
+            assert_eq!(first.notification_channel, NotificationChannel::Email);
+            assert_eq!(first.smtp_host, "smtp.resend.com");
+            assert_eq!(first.smtp_port, 587);
+            assert_eq!(first.smtp_username, "resend");
+            assert_eq!(first.smtp_from, "onboarding@resend.dev");
+            assert!(first.smtp_password.is_empty());
             assert_eq!(first.ntfy_server_url, "https://ntfy.sh");
             assert!(first.ntfy_topic.starts_with("rwd-"));
             assert_eq!(first.ntfy_topic.len(), 16); // "rwd-" + 12 hex chars
@@ -704,9 +708,11 @@ mod tests {
             first.ntfy_topic
         };
 
-        // Reopening the DB keeps the same persisted topic
+        // Reopening the DB keeps the same persisted topic and Resend defaults
         let reopened = Storage::open(&db_path)?;
         let loaded = reopened.get_settings()?;
+        assert_eq!(loaded.notification_channel, NotificationChannel::Email);
+        assert_eq!(loaded.smtp_host, "smtp.resend.com");
         assert_eq!(loaded.ntfy_topic, first_topic);
         Ok(())
     }
@@ -739,8 +745,8 @@ mod tests {
         }
 
         let store = Storage::open(&db_path)?;
-        let s1 = store.get_settings()?;
-        assert_eq!(s1.notification_channel, NotificationChannel::Ntfy);
+        let mut s1 = store.get_settings()?;
+        assert_eq!(s1.notification_channel, NotificationChannel::Email);
         assert_eq!(s1.ntfy_server_url, "https://ntfy.sh");
         assert!(s1.ntfy_topic.starts_with("rwd-"));
         assert_eq!(s1.smtp_username, "user@gmail.com");
@@ -754,6 +760,21 @@ mod tests {
         // Persisted topic stays stable on subsequent reads
         let s2 = store.get_settings()?;
         assert_eq!(s2.ntfy_topic, s1.ntfy_topic);
+
+        // Switching to Ntfy and Both round-trips cleanly through SQLite
+        s1.notification_channel = NotificationChannel::Ntfy;
+        store.save_settings(&s1)?;
+        assert_eq!(
+            store.get_settings()?.notification_channel,
+            NotificationChannel::Ntfy
+        );
+
+        s1.notification_channel = NotificationChannel::Both;
+        store.save_settings(&s1)?;
+        assert_eq!(
+            store.get_settings()?.notification_channel,
+            NotificationChannel::Both
+        );
 
         // NewWatchRule deserializes without recipient_email
         let parsed: NewWatchRule = serde_json::from_str(
