@@ -204,6 +204,16 @@
     .result-list { margin: 6px 0 0; padding-left: 18px; color: #cbd5e1; }
     .secret-status { font-size: 0.76rem; color: #34d399; margin-left: 6px; font-weight: 600; }
     .hidden { display: none; }
+    .autostart-box {
+      margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border);
+    }
+    .toggle-row {
+      display: flex; align-items: center; gap: 10px; cursor: pointer;
+      color: var(--text); font-size: 0.88rem; font-weight: 600; margin: 4px 0;
+    }
+    .toggle-row input[type="checkbox"] {
+      width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; flex-shrink: 0;
+    }
 
     .onboarding-card {
       background: linear-gradient(135deg, rgba(16, 185, 129, 0.14), rgba(15, 23, 42, 0.96) 55%);
@@ -450,6 +460,15 @@
               <button type="button" id="test-email-btn" class="info">Probar envío de email</button>
             </div>
             <div id="test-email-toast" class="toast" role="status" aria-live="polite"></div>
+          </div>
+
+          <div id="autostart-box" class="autostart-box">
+            <label class="toggle-row" for="autostart-enabled">
+              <input id="autostart-enabled" type="checkbox" />
+              <span>Iniciar automáticamente al encender el equipo</span>
+            </label>
+            <div id="autostart-status" class="meta">Se ejecutará en segundo plano junto al icono de la bandeja del sistema.</div>
+            <div id="autostart-toast" class="toast" role="status" aria-live="polite"></div>
           </div>
         </div>
       </div>
@@ -832,6 +851,70 @@
       applySettingsToForm(s);
     }
 
+    function applyAutostartStatus(data) {
+      const toggle = document.getElementById('autostart-enabled');
+      const statusEl = document.getElementById('autostart-status');
+      if (!data.supported) {
+        toggle.checked = false;
+        toggle.disabled = true;
+        statusEl.textContent = data.detail || 'No disponible en modo servidor.';
+        return;
+      }
+      toggle.disabled = false;
+      toggle.checked = Boolean(data.enabled);
+      statusEl.textContent = data.enabled
+        ? 'Activado: se iniciará en segundo plano en la bandeja del sistema al iniciar sesión.'
+        : 'Desactivado: puedes activarlo para ejecutarlo en segundo plano al encender el equipo.';
+    }
+
+    async function loadAutostart() {
+      const statusEl = document.getElementById('autostart-status');
+      const toggle = document.getElementById('autostart-enabled');
+      try {
+        const res = await fetch('/api/settings/autostart');
+        if (!res.ok) {
+          toggle.disabled = true;
+          statusEl.textContent = 'No se pudo comprobar el estado del inicio automático.';
+          return;
+        }
+        const data = await res.json();
+        applyAutostartStatus(data);
+      } catch (e) {
+        toggle.disabled = true;
+        statusEl.textContent = 'Error de red comprobando el estado del inicio automático.';
+      }
+    }
+
+    document.getElementById('autostart-enabled').addEventListener('change', async (e) => {
+      const toggle = e.target;
+      const targetEnabled = toggle.checked;
+      toggle.disabled = true;
+      setToast('autostart-toast', targetEnabled ? 'Activando inicio automático...' : 'Desactivando inicio automático...');
+      try {
+        const res = await fetch('/api/settings/autostart', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: targetEnabled })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+          applyAutostartStatus(data);
+          setToast(
+            'autostart-toast',
+            data.enabled ? '✅ Inicio automático activado.' : '✅ Inicio automático desactivado.'
+          );
+        } else {
+          toggle.checked = !targetEnabled;
+          toggle.disabled = false;
+          setToast('autostart-toast', data.error || 'No se pudo actualizar el inicio automático.', true);
+        }
+      } catch (err) {
+        toggle.checked = !targetEnabled;
+        toggle.disabled = false;
+        setToast('autostart-toast', 'Error de red actualizando el inicio automático.', true);
+      }
+    });
+
     document.getElementById('step1-change-btn').addEventListener('click', () => {
       step1ManuallyExpanded = true;
       renderStep1Onboarding(currentSettings);
@@ -1071,6 +1154,7 @@
     refreshRules();
     refreshLogs();
     loadSettings();
+    loadAutostart();
     setInterval(refreshStatus, 2500);
   </script>
 </body>

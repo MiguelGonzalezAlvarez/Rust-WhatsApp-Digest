@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse};
@@ -9,11 +11,14 @@ use whatsapp_digest_core::{
     NotificationChannel, PublicSettings, Storage, WhatsAppBridge, default_ntfy_server_url,
 };
 
+use crate::autostart::{AutostartManager, AutostartStatus};
+
 #[derive(Clone)]
 pub struct AppState {
     pub storage: Storage,
     pub bridge: WhatsAppBridge,
     pub pipeline: DigestPipeline,
+    pub autostart: Arc<dyn AutostartManager>,
 }
 
 #[derive(Serialize)]
@@ -69,6 +74,11 @@ struct ResendSetupPayload {
 }
 
 #[derive(Deserialize)]
+struct AutostartTogglePayload {
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
 struct UpdateSettingsPayload {
     #[serde(default)]
     notification_channel: Option<NotificationChannel>,
@@ -113,6 +123,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/rules/{id}/simulate", post(simulate_rule))
         .route("/api/settings", get(get_settings).put(update_settings))
         .route("/api/settings/resend-setup", post(setup_resend))
+        .route(
+            "/api/settings/autostart",
+            get(get_autostart).put(update_autostart),
+        )
         .route("/api/settings/test-email", post(send_test_email))
         .route(
             "/api/settings/test-notification",
@@ -352,10 +366,39 @@ async fn list_logs(
         .map_err(internal_error)
 }
 
+async fn get_autostart(
+    State(state): State<AppState>,
+) -> Result<Json<AutostartStatus>, (StatusCode, Json<ApiError>)> {
+    state.autostart.status().map(Json).map_err(internal_error)
+}
+
+async fn update_autostart(
+    State(state): State<AppState>,
+    Json(payload): Json<AutostartTogglePayload>,
+) -> Result<Json<AutostartStatus>, (StatusCode, Json<ApiError>)> {
+    let status = state.autostart.status().map_err(internal_error)?;
+    if !status.supported {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiError {
+                error: status.detail.unwrap_or_else(|| {
+                    "El inicio automático no está disponible en este modo.".to_string()
+                }),
+            }),
+        ));
+    }
+
+    state
+        .autostart
+        .set_enabled(payload.enabled)
+        .map(Json)
+        .map_err(internal_error)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use anyhow::Result;
     use async_trait::async_trait;
@@ -367,6 +410,46 @@ mod tests {
     use whatsapp_digest_core::{DigestDecision, EmailNotifier, SmartAnalyzer, WatchRule};
 
     use super::*;
+
+    struct MockAutostart {
+        supported: bool,
+        enabled: AtomicBool,
+    }
+
+    impl MockAutostart {
+        fn supported(initial: bool) -> Arc<Self> {
+            Arc::new(Self {
+                supported: true,
+                enabled: AtomicBool::new(initial),
+            })
+        }
+
+        fn unsupported() -> Arc<Self> {
+            Arc::new(Self {
+                supported: false,
+                enabled: AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl AutostartManager for MockAutostart {
+        fn status(&self) -> Result<AutostartStatus> {
+            Ok(AutostartStatus {
+                supported: self.supported,
+                enabled: self.enabled.load(Ordering::SeqCst),
+                detail: if self.supported {
+                    None
+                } else {
+                    Some("No disponible en modo servidor.".to_string())
+                },
+            })
+        }
+
+        fn set_enabled(&self, enabled: bool) -> Result<AutostartStatus> {
+            self.enabled.store(enabled, Ordering::SeqCst);
+            self.status()
+        }
+    }
 
     struct MockNotifier {
         digest_calls: AtomicUsize,
@@ -416,7 +499,9 @@ mod tests {
         }
     }
 
-    fn test_app() -> (Router, Arc<MockNotifier>) {
+    fn test_app_with_autostart(
+        autostart: Arc<dyn AutostartManager>,
+    ) -> (Router, Arc<MockNotifier>) {
         let storage = Storage::open_in_memory().expect("in-memory sqlite");
         let bridge = WhatsAppBridge::new();
         let notifier = Arc::new(MockNotifier {
@@ -433,8 +518,13 @@ mod tests {
             storage,
             bridge,
             pipeline,
+            autostart,
         });
         (router, notifier)
+    }
+
+    fn test_app() -> (Router, Arc<MockNotifier>) {
+        test_app_with_autostart(MockAutostart::supported(false))
     }
 
     async fn read_body_string(res: axum::response::Response) -> String {
@@ -893,5 +983,92 @@ mod tests {
         assert_eq!(notif_json["ok"], true);
         assert!(notif_json["message"].as_str().unwrap().contains(&topic1));
         assert_eq!(notifier.test_notif_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn autostart_endpoints_toggle_and_reject_unsupported_mode() {
+        let (app, _) = test_app();
+
+        // Initial GET returns supported=true, enabled=false
+        let get_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/settings/autostart")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+        let initial: Value = serde_json::from_str(&read_body_string(get_res).await).unwrap();
+        assert_eq!(initial["supported"], true);
+        assert_eq!(initial["enabled"], false);
+
+        // PUT enabled=true turns autostart on
+        let enable_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/settings/autostart")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "enabled": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enable_res.status(), StatusCode::OK);
+        let enabled_json: Value =
+            serde_json::from_str(&read_body_string(enable_res).await).unwrap();
+        assert_eq!(enabled_json["supported"], true);
+        assert_eq!(enabled_json["enabled"], true);
+
+        // PUT enabled=false turns autostart back off
+        let disable_res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/settings/autostart")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "enabled": false }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disable_res.status(), StatusCode::OK);
+        let disabled_json: Value =
+            serde_json::from_str(&read_body_string(disable_res).await).unwrap();
+        assert_eq!(disabled_json["enabled"], false);
+
+        // Unsupported (--server) mode reports supported=false and rejects PUT with 400
+        let (server_app, _) = test_app_with_autostart(MockAutostart::unsupported());
+        let srv_get = server_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/settings/autostart")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(srv_get.status(), StatusCode::OK);
+        let srv_status: Value = serde_json::from_str(&read_body_string(srv_get).await).unwrap();
+        assert_eq!(srv_status["supported"], false);
+        assert_eq!(srv_status["enabled"], false);
+
+        let srv_put = server_app
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/settings/autostart")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "enabled": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(srv_put.status(), StatusCode::BAD_REQUEST);
     }
 }
