@@ -38,3 +38,12 @@
   2. Expose `POST /api/settings/resend-setup` accepting `{"api_key": "re_...", "from_email": optional}` to configure Resend in one step and return masked `PublicSettings` without ever echoing the plaintext key.
   3. Surface a prominent Spanish **Paso 1** onboarding card at the top of `ui.html` walking the user through creating a Resend API key, with a one-click secondary option to switch to `ntfy.sh` push notifications without registration; once configured, collapse Step 1 into a compact green status banner and reveal Steps 2–4.
 - **Consequences**: Email delivery is ready in under a minute with Resend's free tier, while `ntfy.sh`, Brevo, Gmail, custom SMTP, and `RWD_SMTP_*` env fallbacks remain first-class options.
+
+## ADR-006: Unattended AI Software Factory Guardrails & Circuit Breaker
+- **Status**: Accepted
+- **Context**: Running the AI Software Factory on a recurring schedule (`/schedule` / `/automation`) without human supervision introduces risks of broken `main`, secret leaks, concurrent PR collisions, runaway retry loops, and self-modifying CI/policy bypasses.
+- **Decision**:
+  1. **Preflight & Hygiene Gate**: Require `.factory/scripts/factory-preflight.sh` before any unattended tick (verifying `git`/`cargo`/`gh`, `gh auth status`, clean tracked working tree, untracked `.env`, open PR count, and next eligible issue) and upgrade `.factory/scripts/factory-check.sh` with Gate 0/4 (blocking tracked `.env`/`*.db` files and common API key prefixes, while auto-sourcing `$HOME/.cargo/env` for non-interactive shells).
+  2. **Strict Unattended Policy (`.factory/POLICY.md`)**: Enforce 1 issue per tick with a single-flight PR lock, `factory/issue-<N>-<slug>` branch + PR workflow (never push directly to `main`, never force-push), a **2-failure Circuit Breaker** that applies `stage:blocked` and halts retries until a human intervenes, and an auto-merge policy that strictly forbids auto-merging any PR touching `.github/workflows/**` or `.factory/POLICY.md`.
+  3. **Reusable Runbook & Human Docs**: Provide `.factory/prompts/autonomous-loop.md` for scheduled ticks, `.env.example` for safe SMTP templates, and `CONTRIBUTING.md` for human issue intake and Factory PR review.
+- **Consequences**: Scheduled autonomous runs stay bounded, deterministic, and safe against infinite loops, credential leaks, and self-approved policy changes.

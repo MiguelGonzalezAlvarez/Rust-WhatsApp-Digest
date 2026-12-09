@@ -28,9 +28,11 @@ Rust-WhatsApp-Digest/
 ├── crates/
 │   ├── core/          # Lógica pura en Rust (SQLite, filtro 0-tokens, IA, SMTP, whatsapp-rust, scheduler)
 │   └── app/           # Binario de escritorio/servidor + UI web local con QR en vivo
-├── .factory/          # AI Software Factory (manual de 6 etapas, ADRs, learnings, prompts por rol, gates)
+├── .factory/          # AI Software Factory (manual, POLICY.md, ADRs, learnings, prompts, preflight & gates)
 ├── .github/           # CI en Rust + templates de Intake y Review
+├── .env.example       # Plantilla segura de variables RWD_SMTP_* (copiar a .env, nunca commitear)
 ├── AGENTS.md          # Contexto compartido y reglas para agentes autónomos
+├── CONTRIBUTING.md    # Guía para abrir issues, ejecutar checks locales y revisar PRs de la Factory
 ├── Dockerfile         # Contenedor listo para despliegue 24/7 en VPS/Cloud
 └── docker-compose.yml
 ```
@@ -74,7 +76,7 @@ cargo run --release --bin whatsapp-digest -- --no-browser
 ```bash
 docker compose up -d
 ```
-Para despliegues 24/7 en servidor (VPS / Docker), puedes definir credenciales SMTP a nivel de servidor mediante variables de entorno; se usan automáticamente como respaldo si los campos SMTP en la base de datos están vacíos:
+Para despliegues 24/7 en servidor (VPS / Docker), copia [`.env.example`](./.env.example) a `.env` (nunca se commitea) y define tus credenciales SMTP a nivel de servidor; se usan automáticamente como respaldo si los campos SMTP en la base de datos están vacíos:
 - `RWD_SMTP_HOST` (ej. `smtp-relay.brevo.com` o `smtp.resend.com`)
 - `RWD_SMTP_PORT` (ej. `587`)
 - `RWD_SMTP_USERNAME`
@@ -90,9 +92,15 @@ Este repositorio implementa el modelo de **AI Software Factory** (automatizació
 1. **Intake (`stage:intake`)**: Toda mejora o bug entra como GitHub Issue estructurado con criterios de aceptación.
 2. **Triage (`stage:triage`)**: Clasificación, impacto/esfuerzo y detección de contexto faltante (`.factory/prompts/triage.md`).
 3. **Planning (`stage:planning`)**: Plan concreto de archivos, impacto en tokens y pruebas (`.factory/prompts/planner.md`).
-4. **Building (`stage:building`)**: Implementación en rama y paso obligatorio por `.factory/scripts/factory-check.sh` (`cargo fmt`, `clippy -D warnings`, `cargo test`).
+4. **Building (`stage:building`)**: Implementación en rama (`factory/issue-<N>-<slug>`) y paso obligatorio por `.factory/scripts/factory-check.sh` (escaneo de secretos/higiene, `cargo fmt`, `clippy -D warnings`, `cargo test`).
 5. **Review (`stage:review`)**: Revisión por un agente **independiente** al autor (`.factory/prompts/reviewer.md`).
-6. **Done (`stage:done`)**: Merge humano y registro de aprendizajes en `.factory/LEARNINGS.md`.
+6. **Done (`stage:done`)**: Merge (automático solo bajo [`.factory/POLICY.md`](./.factory/POLICY.md) o humano si toca CI/políticas) y registro de aprendizajes en `.factory/LEARNINGS.md`.
+
+Para ejecución desatendida y programada:
+- **Preflight de seguridad:** `.factory/scripts/factory-preflight.sh` valida herramientas, autenticación `gh`, árbol limpio, ausencia de `.env` rastreado, PRs abiertos y siguiente issue elegible.
+- **Política y Circuit Breaker:** [`.factory/POLICY.md`](./.factory/POLICY.md) (máximo 1 issue por ejecución, sin push directo a `main`, bloqueo `stage:blocked` tras 2 intentos fallidos).
+- **Runbook programado:** [`.factory/prompts/autonomous-loop.md`](./.factory/prompts/autonomous-loop.md) listo para pegar en `/schedule` o `/automation`.
+- **Contribución humana:** consulta [`CONTRIBUTING.md`](./CONTRIBUTING.md) para abrir issues, ejecutar los gates localmente y revisar PRs de la Factory.
 
 ---
 
