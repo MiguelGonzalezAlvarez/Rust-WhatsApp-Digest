@@ -868,12 +868,21 @@
     }
 
     async function loadAutostart() {
+      const statusEl = document.getElementById('autostart-status');
+      const toggle = document.getElementById('autostart-enabled');
       try {
         const res = await fetch('/api/settings/autostart');
-        if (!res.ok) return;
+        if (!res.ok) {
+          toggle.disabled = true;
+          statusEl.textContent = 'No se pudo comprobar el estado del inicio automático.';
+          return;
+        }
         const data = await res.json();
         applyAutostartStatus(data);
-      } catch (e) {}
+      } catch (e) {
+        toggle.disabled = true;
+        statusEl.textContent = 'Error de red comprobando el estado del inicio automático.';
+      }
     }
 
     document.getElementById('autostart-enabled').addEventListener('change', async (e) => {

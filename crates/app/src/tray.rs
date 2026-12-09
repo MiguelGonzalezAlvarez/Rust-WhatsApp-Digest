@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use tokio::sync::watch;
 use tracing::{info, warn};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use whatsapp_digest_core::ConnectionStatus;
 
 const TRAY_ICON_SIZE: u32 = 32;
@@ -107,6 +107,59 @@ impl TrayController {
     }
 }
 
+/// Initializes any OS-level application runtime needed before creating a tray icon.
+#[cfg(target_os = "macos")]
+fn init_os_tray_runtime() {
+    if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
+        let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Accessory);
+        app.finishLaunching();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn init_os_tray_runtime() {}
+
+/// Pumps pending native window/application events so tray clicks & menu actions fire on Windows and macOS.
+#[cfg(target_os = "windows")]
+fn pump_os_events() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+    };
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    unsafe {
+        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn pump_os_events() {
+    use objc2_app_kit::{NSApplication, NSEventMask};
+    use objc2_foundation::{MainThreadMarker, NSDate, NSDefaultRunLoopMode};
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    objc2::rc::autoreleasepool(|_| {
+        let app = NSApplication::sharedApplication(mtm);
+        let mode = unsafe { NSDefaultRunLoopMode };
+        let until = NSDate::distantPast();
+        while let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+            NSEventMask::Any,
+            Some(&until),
+            mode,
+            true,
+        ) {
+            app.sendEvent(&event);
+        }
+    });
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn pump_os_events() {}
+
 /// Runs the desktop system tray loop on the calling thread until shutdown or tray Quit.
 ///
 /// If the OS has no active tray host (e.g., headless Linux without D-Bus), logs a warning and
@@ -117,6 +170,7 @@ pub fn run_tray_loop(
     mut shutdown_rx: watch::Receiver<bool>,
     shutdown_tx: watch::Sender<bool>,
 ) {
+    init_os_tray_runtime();
     let initial_status = status_rx.borrow().clone();
     let controller = match TrayController::try_new(&initial_status) {
         Ok(ctrl) => {
@@ -135,6 +189,8 @@ pub fn run_tray_loop(
         }
 
         if let Some(ref ctrl) = controller {
+            pump_os_events();
+
             if status_rx.has_changed().unwrap_or(false) {
                 let latest = status_rx.borrow_and_update().clone();
                 ctrl.update_status(&latest);
@@ -155,6 +211,7 @@ pub fn run_tray_loop(
             while let Ok(event) = TrayIconEvent::receiver().try_recv() {
                 if let TrayIconEvent::Click {
                     button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
                     ..
                 } = event
                     && let Err(err) = open::that(&dashboard_url)
@@ -209,5 +266,17 @@ mod tests {
         });
         assert_eq!(err_label, "Estado: Error de conexión");
         assert!(!err_label.contains("123"));
+    }
+
+    #[test]
+    fn run_tray_loop_exits_promptly_when_shutdown_signaled() {
+        let (_status_tx, status_rx) = watch::channel(ConnectionStatus::Disconnected);
+        let (shutdown_tx, shutdown_rx) = watch::channel(true);
+        run_tray_loop(
+            "http://127.0.0.1:3742".to_string(),
+            status_rx,
+            shutdown_rx,
+            shutdown_tx,
+        );
     }
 }

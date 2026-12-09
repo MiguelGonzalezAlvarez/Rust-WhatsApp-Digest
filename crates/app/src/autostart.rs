@@ -5,6 +5,7 @@ use auto_launch::{
     AutoLaunch, AutoLaunchBuilder, LinuxLaunchMode, MacOSLaunchMode, WindowsEnableMode,
 };
 use serde::Serialize;
+use tracing::warn;
 
 const APP_AUTOSTART_NAME: &str = "rust-whatsapp-digest";
 const DEFAULT_PORT: u16 = 3742;
@@ -32,8 +33,9 @@ pub fn build_autostart_args(port: u16, data_dir: Option<&Path>) -> Vec<String> {
         args.push(port.to_string());
     }
     if let Some(dir) = data_dir {
+        let abs_dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
         args.push("--data-dir".to_string());
-        args.push(dir.to_string_lossy().to_string());
+        args.push(abs_dir.to_string_lossy().to_string());
     }
     args
 }
@@ -109,7 +111,13 @@ impl AutostartManager for OsAutostartManager {
                 .map_err(|err| anyhow!("No se pudo desactivar el inicio automático: {err}"))?;
         }
 
-        let current = launcher.is_enabled().unwrap_or(enabled);
+        let current = match launcher.is_enabled() {
+            Ok(state) => state,
+            Err(err) => {
+                warn!("Could not verify autostart status after update: {err}");
+                enabled
+            }
+        };
         Ok(AutostartStatus {
             supported: true,
             enabled: current,
@@ -143,6 +151,16 @@ mod tests {
                 "/var/lib/rwd-data".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn build_autostart_args_converts_relative_data_dir_to_absolute() {
+        let rel_dir = PathBuf::from("relative-rwd-data");
+        let args = build_autostart_args(DEFAULT_PORT, Some(&rel_dir));
+        assert_eq!(args[0], "--no-browser");
+        assert_eq!(args[1], "--data-dir");
+        assert!(Path::new(&args[2]).is_absolute(), "got {}", args[2]);
+        assert!(args[2].ends_with("relative-rwd-data"));
     }
 
     #[test]

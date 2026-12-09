@@ -3722,6 +3722,9 @@ dependencies = [
  "clap",
  "dirs",
  "http-body-util",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "open",
  "serde",
  "serde_json",
@@ -3731,6 +3734,7 @@ dependencies = [
  "tracing-subscriber",
  "tray-icon",
  "whatsapp-digest-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
