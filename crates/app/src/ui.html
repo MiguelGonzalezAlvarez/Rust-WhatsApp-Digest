@@ -136,6 +136,37 @@
       background: rgba(15, 23, 42, 0.7); padding: 1px 5px; border-radius: 4px; font-size: 0.79rem;
     }
 
+    .ntfy-box {
+      background: linear-gradient(135deg, rgba(16, 185, 129, 0.14), rgba(56, 189, 248, 0.08));
+      border: 1px solid #065f46; border-radius: 12px; padding: 14px; margin: 12px 0 6px;
+    }
+    .ntfy-box-title {
+      font-size: 0.86rem; font-weight: 700; color: #34d399; margin-bottom: 6px;
+    }
+    .ntfy-topic-pill {
+      display: inline-block; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.86rem; font-weight: 700; color: #ecfdf5; background: rgba(2, 44, 34, 0.85);
+      border: 1px solid #047857; border-radius: 6px; padding: 3px 9px; margin: 4px 0 8px;
+      word-break: break-all;
+    }
+    .ntfy-link {
+      display: inline-block; color: #7dd3fc; font-weight: 600; font-size: 0.84rem;
+      text-decoration: underline; word-break: break-all; margin-bottom: 6px;
+    }
+    .ntfy-link:hover { color: #e0f2fe; }
+    .ntfy-actions {
+      display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px;
+    }
+    .ntfy-actions button { margin-top: 0; padding: 8px 12px; font-size: 0.82rem; }
+    details.advanced-ntfy {
+      margin-top: 10px; font-size: 0.8rem; color: var(--muted);
+    }
+    details.advanced-ntfy summary { cursor: pointer; font-weight: 600; color: #cbd5e1; }
+    .presets-bar {
+      display: flex; flex-wrap: wrap; gap: 7px; margin: 10px 0 8px;
+    }
+    .muted-note { color: var(--muted); font-weight: 400; font-size: 0.78rem; }
+
     .test-email-box {
       margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border);
     }
@@ -180,7 +211,7 @@
     <header>
       <div>
         <h1>Rust-WhatsApp-Digest</h1>
-        <p class="subtitle">Vigila tus grupos de WhatsApp en local con <strong>0 tokens en días tranquilos</strong>, detecta encuestas nativas al instante y recibe correo solo cuando importa.</p>
+        <p class="subtitle">Vigila tus grupos de WhatsApp en local con <strong>0 tokens en días tranquilos</strong>, detecta encuestas nativas al instante y recibe avisos <strong>push gratis (ntfy.sh) o por email</strong> solo cuando importa.</p>
       </div>
       <div id="conn-badge" class="badge warn">Conectando con WhatsApp...</div>
     </header>
@@ -188,7 +219,7 @@
     <div class="stepper" aria-label="Flujo de configuración en 4 pasos">
       <div class="step-pill"><span class="step-num">1</span><div><strong>Añade un grupo</strong><span>Elige qué quieres detectar</span></div></div>
       <div class="step-pill"><span class="step-num">2</span><div><strong>Vincula WhatsApp</strong><span>Escanea el QR en vivo</span></div></div>
-      <div class="step-pill"><span class="step-num">3</span><div><strong>Correo e IA</strong><span>SMTP + prueba de envío</span></div></div>
+      <div class="step-pill"><span class="step-num">3</span><div><strong>Notificaciones e IA</strong><span>ntfy.sh gratis o SMTP</span></div></div>
       <div class="step-pill"><span class="step-num">4</span><div><strong>Simula y verifica</strong><span>Prueba una encuesta real</span></div></div>
     </div>
 
@@ -213,8 +244,8 @@
 
             <div class="row">
               <div>
-                <label for="recipient-email">Correo destino</label>
-                <input id="recipient-email" type="email" placeholder="tu@gmail.com" required />
+                <label for="recipient-email">Correo destino <span id="recipient-email-hint" class="muted-note">(opcional si usas ntfy gratis)</span></label>
+                <input id="recipient-email" type="email" placeholder="tu@gmail.com (opcional con ntfy)" />
               </div>
               <div>
                 <label for="digest-time">Hora del repaso diario</label>
@@ -254,31 +285,74 @@
 
         <div class="card">
           <div class="card-header">
-            <h2><span class="step-tag">Paso 3</span> Correo (SMTP) e IA ligera</h2>
-          </div>
-
-          <div class="tip-box">
-            <strong>Truco rápido para Gmail:</strong> Activa la verificación en 2 pasos en Google y crea una <strong>Contraseña de aplicación</strong> en <code>myaccount.google.com/apppasswords</code>.<br />
-            Pega esa clave de 16 letras aquí abajo (nunca tu contraseña habitual) y pulsa <em>Probar envío de email</em>.
+            <h2><span class="step-tag">Paso 3</span> Notificaciones e IA ligera</h2>
           </div>
 
           <form id="settings-form">
-            <div class="row">
+            <label for="notif-channel">Canal de notificaciones</label>
+            <select id="notif-channel">
+              <option value="ntfy">ntfy.sh Push gratis (Recomendado — sin contraseñas ni cuentas)</option>
+              <option value="email">Email gratuito (Brevo / Resend) o Gmail SMTP</option>
+              <option value="both">Ambos (Push ntfy + Email)</option>
+            </select>
+
+            <div id="ntfy-section" class="ntfy-box">
+              <div class="ntfy-box-title">Tu canal push privado y gratuito (ntfy.sh)</div>
+              <div>Topic privado: <span id="ntfy-topic-display" class="ntfy-topic-pill">Cargando...</span></div>
               <div>
-                <label for="smtp-host">Servidor SMTP</label>
-                <input id="smtp-host" value="smtp.gmail.com" />
+                <a id="ntfy-channel-link" class="ntfy-link" href="https://ntfy.sh/" target="_blank" rel="noopener noreferrer">https://ntfy.sh/</a>
               </div>
-              <div>
-                <label for="smtp-port">Puerto</label>
-                <input id="smtp-port" type="number" value="587" />
+              <div class="meta">Ábrelo en tu móvil o PC para recibir alertas al instante (también funciona con la app móvil gratuita de ntfy).</div>
+              <div class="ntfy-actions">
+                <button type="button" id="copy-ntfy-btn" class="secondary">Copiar enlace</button>
+                <button type="button" id="test-ntfy-btn" class="info">Probar notificación ahora</button>
               </div>
+              <div id="test-ntfy-toast" class="toast" role="status" aria-live="polite"></div>
+
+              <details class="advanced-ntfy">
+                <summary>Opciones avanzadas de ntfy (servidor propio o cambiar topic)</summary>
+                <div class="row">
+                  <div>
+                    <label for="ntfy-server-url">Servidor ntfy</label>
+                    <input id="ntfy-server-url" value="https://ntfy.sh" placeholder="https://ntfy.sh" />
+                  </div>
+                  <div>
+                    <label for="ntfy-topic">Topic privado</label>
+                    <input id="ntfy-topic" placeholder="Dejar vacío para mantener el actual" />
+                  </div>
+                </div>
+              </details>
             </div>
-            <label for="smtp-user">Usuario SMTP (tu Gmail)</label>
-            <input id="smtp-user" type="email" placeholder="tu@gmail.com" />
-            <label for="smtp-pass">Contraseña de aplicación SMTP <span id="smtp-pass-status" class="secret-status"></span></label>
-            <input id="smtp-pass" type="password" placeholder="xxxx xxxx xxxx xxxx (vacío = mantener)" autocomplete="new-password" />
-            <label for="smtp-from">Remitente (From)</label>
-            <input id="smtp-from" type="email" placeholder="tu@gmail.com (opcional, usa Usuario SMTP)" />
+
+            <div id="smtp-section" class="hidden">
+              <label>Presets rápidos de SMTP gratuito</label>
+              <div id="smtp-presets" class="presets-bar">
+                <button type="button" class="chip" data-preset="brevo">Brevo (300 emails/día gratis)</button>
+                <button type="button" class="chip" data-preset="resend">Resend (3.000/mes gratis)</button>
+                <button type="button" class="chip" data-preset="gmail">Gmail (App Password)</button>
+                <button type="button" class="chip" data-preset="custom">SMTP personalizado</button>
+              </div>
+              <div id="smtp-tip-box" class="tip-box">
+                <strong>Presets gratuitos:</strong> Elige <strong>Brevo</strong> (300/día gratis), <strong>Resend</strong> (3.000/mes gratis, usuario <code>resend</code>) o <strong>Gmail</strong> con Contraseña de aplicación en <code>myaccount.google.com/apppasswords</code>.
+              </div>
+
+              <div class="row">
+                <div>
+                  <label for="smtp-host">Servidor SMTP</label>
+                  <input id="smtp-host" value="smtp.gmail.com" />
+                </div>
+                <div>
+                  <label for="smtp-port">Puerto</label>
+                  <input id="smtp-port" type="number" value="587" />
+                </div>
+              </div>
+              <label for="smtp-user">Usuario SMTP</label>
+              <input id="smtp-user" type="text" placeholder="tu@gmail.com o resend" />
+              <label for="smtp-pass">Contraseña / API Key SMTP <span id="smtp-pass-status" class="secret-status"></span></label>
+              <input id="smtp-pass" type="password" placeholder="Clave SMTP (vacío = mantener)" autocomplete="new-password" />
+              <label for="smtp-from">Remitente (From)</label>
+              <input id="smtp-from" type="email" placeholder="alertas@tudominio.com (opcional, usa Usuario SMTP)" />
+            </div>
 
             <label for="llm-provider">Motor de análisis IA</label>
             <select id="llm-provider">
@@ -306,8 +380,8 @@
             <div id="settings-toast" class="toast" role="status" aria-live="polite"></div>
           </form>
 
-          <div class="test-email-box">
-            <label for="test-email-recipient">Comprobar configuración SMTP</label>
+          <div id="test-email-box" class="test-email-box hidden">
+            <label for="test-email-recipient">Comprobar configuración SMTP (email de prueba)</label>
             <div class="inline-row">
               <input id="test-email-recipient" type="email" placeholder="tu@gmail.com" />
               <button type="button" id="test-email-btn" class="info">Probar envío de email</button>
@@ -342,6 +416,78 @@
       el.className = isError ? 'toast err' : 'toast';
     }
 
+    function buildSafeNtfyUrl(serverUrl, topic) {
+      const rawBase = String(serverUrl || 'https://ntfy.sh').trim().replace(/\/+$/, '');
+      const safeBase = /^https?:\/\//i.test(rawBase) ? rawBase : 'https://ntfy.sh';
+      const cleanTopic = String(topic || '').trim();
+      return cleanTopic ? `${safeBase}/${encodeURIComponent(cleanTopic)}` : `${safeBase}/`;
+    }
+
+    function updateNtfyPreview(serverUrl, topic) {
+      const cleanTopic = String(topic || '').trim();
+      const fullUrl = buildSafeNtfyUrl(serverUrl, cleanTopic);
+      const topicEl = document.getElementById('ntfy-topic-display');
+      const linkEl = document.getElementById('ntfy-channel-link');
+      topicEl.textContent = cleanTopic || '(pendiente)';
+      linkEl.href = fullUrl;
+      linkEl.textContent = fullUrl;
+    }
+
+    function updateChannelVisibility() {
+      const channel = document.getElementById('notif-channel').value;
+      const ntfySection = document.getElementById('ntfy-section');
+      const smtpSection = document.getElementById('smtp-section');
+      const testEmailBox = document.getElementById('test-email-box');
+      const recipientInput = document.getElementById('recipient-email');
+      const recipientHint = document.getElementById('recipient-email-hint');
+
+      const showNtfy = channel === 'ntfy' || channel === 'both';
+      const showEmail = channel === 'email' || channel === 'both';
+
+      ntfySection.classList.toggle('hidden', !showNtfy);
+      smtpSection.classList.toggle('hidden', !showEmail);
+      testEmailBox.classList.toggle('hidden', !showEmail);
+
+      recipientInput.required = showEmail;
+      if (showEmail) {
+        recipientHint.textContent = '(obligatorio para Email)';
+        recipientInput.placeholder = 'tu@gmail.com';
+      } else {
+        recipientHint.textContent = '(opcional si usas ntfy gratis)';
+        recipientInput.placeholder = 'tu@gmail.com (opcional con ntfy)';
+      }
+    }
+
+    function applySmtpPreset(preset) {
+      const hostEl = document.getElementById('smtp-host');
+      const portEl = document.getElementById('smtp-port');
+      const userEl = document.getElementById('smtp-user');
+      const tipEl = document.getElementById('smtp-tip-box');
+
+      if (preset === 'brevo') {
+        hostEl.value = 'smtp-relay.brevo.com';
+        portEl.value = 587;
+        tipEl.innerHTML = '<strong>Brevo (300 emails/día gratis):</strong> Usa tu login SMTP de Brevo y tu clave SMTP generada en <code>app.brevo.com</code> → SMTP &amp; API.';
+        userEl.focus();
+      } else if (preset === 'resend') {
+        hostEl.value = 'smtp.resend.com';
+        portEl.value = 587;
+        userEl.value = 'resend';
+        tipEl.innerHTML = '<strong>Resend (3.000 emails/mes gratis):</strong> El usuario SMTP siempre es <code>resend</code> y la contraseña es tu API Key (<code>re_...</code>). Indica un remitente verificado en <em>Remitente (From)</em>.';
+        document.getElementById('smtp-pass').focus();
+      } else if (preset === 'gmail') {
+        hostEl.value = 'smtp.gmail.com';
+        portEl.value = 587;
+        tipEl.innerHTML = '<strong>Gmail (App Password):</strong> Activa la verificación en 2 pasos en Google y crea una clave de 16 letras en <code>myaccount.google.com/apppasswords</code>.';
+        userEl.focus();
+      } else {
+        hostEl.value = '';
+        portEl.value = 587;
+        tipEl.innerHTML = '<strong>SMTP personalizado:</strong> Introduce el host, puerto STARTTLS (normalmente <code>587</code>), usuario y contraseña de tu proveedor.';
+        hostEl.focus();
+      }
+    }
+
     function updateLlmVisibility() {
       const provider = document.getElementById('llm-provider').value;
       const modelRow = document.getElementById('llm-model-row');
@@ -369,8 +515,8 @@
         .map(item => `<li>${escapeHtml(item)}</li>`)
         .join('');
       const emailBadge = data.email_sent
-        ? '📧 Email real enviado'
-        : (data.decision.should_notify ? '👁️ Solo vista previa (sin enviar email)' : '✅ Sin novedades relevantes');
+        ? '🔔 Alerta real enviada'
+        : (data.decision.should_notify ? '👁️ Solo vista previa (sin enviar alerta)' : '✅ Sin novedades relevantes');
       box.className = 'result-box visible';
       box.innerHTML = `
         <div class="result-title">${escapeHtml(data.rule.group_name)} — ${emailBadge}</div>
@@ -433,21 +579,26 @@
         box.innerHTML = '<p class="meta">Aún no has añadido ningún grupo. Empieza en el Paso 1.</p>';
         return;
       }
-      box.innerHTML = rules.map(r => `
+      box.innerHTML = rules.map(r => {
+        const destLabel = r.recipient_email && r.recipient_email.trim()
+          ? `Correo: ${escapeHtml(r.recipient_email)}`
+          : 'Destino: Push ntfy.sh';
+        return `
         <div class="rule-item">
           <div class="rule-head">
             <strong>${escapeHtml(r.group_name)}</strong>
             <button type="button" class="danger" data-action="delete" data-id="${escapeHtml(r.id)}">Eliminar</button>
           </div>
-          <div class="meta">Correo: ${escapeHtml(r.recipient_email)} · Repaso diario: ${String(r.digest_hour).padStart(2,'0')}:${String(r.digest_minute).padStart(2,'0')}</div>
+          <div class="meta">${destLabel} · Repaso diario: ${String(r.digest_hour).padStart(2,'0')}:${String(r.digest_minute).padStart(2,'0')}</div>
           <div class="meta">Criterio: ${escapeHtml(r.tracking_description)}</div>
           <div class="actions">
             <button type="button" class="secondary" data-action="sim-preview" data-id="${escapeHtml(r.id)}">Simular encuesta (solo vista)</button>
-            <button type="button" class="info" data-action="sim-email" data-id="${escapeHtml(r.id)}">Simular encuesta y enviar email real</button>
+            <button type="button" class="info" data-action="sim-email" data-id="${escapeHtml(r.id)}">Simular encuesta y enviar alerta real</button>
             <button type="button" data-action="live-run" data-id="${escapeHtml(r.id)}">Ejecutar repaso de últimas 24h</button>
           </div>
         </div>
-      `).join('');
+      `;
+      }).join('');
     }
 
     document.getElementById('quick-fill-bar').addEventListener('click', (e) => {
@@ -473,6 +624,60 @@
     });
 
     document.getElementById('llm-provider').addEventListener('change', updateLlmVisibility);
+    document.getElementById('notif-channel').addEventListener('change', updateChannelVisibility);
+    document.getElementById('smtp-presets').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-preset]');
+      if (!btn) return;
+      applySmtpPreset(btn.dataset.preset);
+    });
+    document.getElementById('ntfy-server-url').addEventListener('input', () => {
+      updateNtfyPreview(
+        document.getElementById('ntfy-server-url').value,
+        document.getElementById('ntfy-topic').value
+      );
+    });
+    document.getElementById('ntfy-topic').addEventListener('input', () => {
+      updateNtfyPreview(
+        document.getElementById('ntfy-server-url').value,
+        document.getElementById('ntfy-topic').value
+      );
+    });
+    document.getElementById('copy-ntfy-btn').addEventListener('click', async () => {
+      const url = document.getElementById('ntfy-channel-link').href;
+      try {
+        await navigator.clipboard.writeText(url);
+        setToast('test-ntfy-toast', `Enlace copiado: ${url}`);
+      } catch (e) {
+        setToast('test-ntfy-toast', `Copia este enlace manualmente: ${url}`);
+      }
+    });
+    document.getElementById('test-ntfy-btn').addEventListener('click', async () => {
+      const btn = document.getElementById('test-ntfy-btn');
+      const recipient = (
+        document.getElementById('test-email-recipient').value ||
+        document.getElementById('smtp-user').value ||
+        ''
+      ).trim();
+      btn.disabled = true;
+      setToast('test-ntfy-toast', 'Enviando notificación de prueba...');
+      try {
+        const res = await fetch('/api/settings/test-notification', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(recipient ? { recipient } : {})
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+          setToast('test-ntfy-toast', `✅ ${data.message || 'Notificación enviada.'}`);
+        } else {
+          setToast('test-ntfy-toast', data.error || 'No se pudo enviar la notificación de prueba.', true);
+        }
+      } catch (e) {
+        setToast('test-ntfy-toast', 'Error de red enviando notificación de prueba.', true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
 
     async function refreshLogs() {
       const res = await fetch('/api/logs');
@@ -494,6 +699,10 @@
     async function loadSettings() {
       const res = await fetch('/api/settings');
       const s = await res.json();
+      document.getElementById('notif-channel').value = s.notification_channel || 'ntfy';
+      document.getElementById('ntfy-server-url').value = s.ntfy_server_url || 'https://ntfy.sh';
+      document.getElementById('ntfy-topic').value = s.ntfy_topic || '';
+      updateNtfyPreview(s.ntfy_server_url, s.ntfy_topic);
       document.getElementById('smtp-host').value = s.smtp_host;
       document.getElementById('smtp-port').value = s.smtp_port;
       document.getElementById('smtp-user').value = s.smtp_username;
@@ -503,9 +712,10 @@
       document.getElementById('llm-base').value = s.llm_base_url;
       document.getElementById('smtp-pass-status').textContent = s.has_smtp_password ? '✓ Guardada' : '';
       document.getElementById('llm-key-status').textContent = s.has_llm_api_key ? '✓ Guardada' : '';
-      if (s.smtp_username && !document.getElementById('test-email-recipient').value) {
+      if (s.smtp_username && s.smtp_username.includes('@') && !document.getElementById('test-email-recipient').value) {
         document.getElementById('test-email-recipient').value = s.smtp_username;
       }
+      updateChannelVisibility();
       updateLlmVisibility();
     }
 
@@ -545,6 +755,9 @@
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          notification_channel: document.getElementById('notif-channel').value,
+          ntfy_server_url: document.getElementById('ntfy-server-url').value,
+          ntfy_topic: document.getElementById('ntfy-topic').value,
           smtp_host: document.getElementById('smtp-host').value,
           smtp_port: Number(document.getElementById('smtp-port').value),
           smtp_username: smtpUser,
@@ -558,9 +771,14 @@
       });
       if (res.ok) {
         const s = await res.json();
+        document.getElementById('notif-channel').value = s.notification_channel || 'ntfy';
+        document.getElementById('ntfy-server-url').value = s.ntfy_server_url || 'https://ntfy.sh';
+        document.getElementById('ntfy-topic').value = s.ntfy_topic || '';
+        updateNtfyPreview(s.ntfy_server_url, s.ntfy_topic);
+        updateChannelVisibility();
         document.getElementById('smtp-pass-status').textContent = s.has_smtp_password ? '✓ Guardada' : '';
         document.getElementById('llm-key-status').textContent = s.has_llm_api_key ? '✓ Guardada' : '';
-        if (smtpUser && !document.getElementById('test-email-recipient').value) {
+        if (smtpUser && smtpUser.includes('@') && !document.getElementById('test-email-recipient').value) {
           document.getElementById('test-email-recipient').value = smtpUser;
         }
         setToast('settings-toast', 'Ajustes guardados correctamente.');

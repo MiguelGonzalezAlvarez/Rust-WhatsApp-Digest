@@ -112,6 +112,16 @@ impl DigestPipeline {
         self.notifier.send_test_email(recipient, &settings).await
     }
 
+    /// Sends a test notification through the currently configured channel
+    /// (`ntfy`, `email`, or `both`) and returns a human-readable confirmation.
+    pub async fn send_test_notification(&self, recipient_email: Option<&str>) -> Result<String> {
+        let settings = self.storage.get_settings()?;
+        let cleaned = recipient_email.map(str::trim).filter(|r| !r.is_empty());
+        self.notifier
+            .send_test_notification(cleaned, &settings)
+            .await
+    }
+
     /// Runs a realistic simulated dinner poll through `prepare_digest_input` ->
     /// `analyzer` -> optional `notifier` without inserting fake data into
     /// `messages` or marking the day's scheduled run as done.
@@ -374,6 +384,113 @@ mod tests {
         assert!(stored.is_empty());
         assert!(!storage.has_run_for_date(&rule.id, Local::now().date_naive())?);
         assert!(storage.list_digest_logs(10)?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pipeline_dispatches_via_multi_notifier_for_all_channels() -> Result<()> {
+        use crate::models::NotificationChannel;
+        use crate::notifier::MultiNotifier;
+
+        struct ChannelStub {
+            channel: &'static str,
+            digests: AtomicUsize,
+            tests: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl EmailNotifier for ChannelStub {
+            async fn send_digest(
+                &self,
+                _rule: &WatchRule,
+                _decision: &DigestDecision,
+                _settings: &AppSettings,
+            ) -> Result<()> {
+                self.digests.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            async fn send_test_email(
+                &self,
+                _recipient: &str,
+                _settings: &AppSettings,
+            ) -> Result<()> {
+                self.tests.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            async fn send_test_notification(
+                &self,
+                recipient_email: Option<&str>,
+                settings: &AppSettings,
+            ) -> Result<String> {
+                self.tests.fetch_add(1, Ordering::SeqCst);
+                if self.channel == "ntfy" {
+                    Ok(format!(
+                        "Notificación push enviada a ntfy.sh/{}",
+                        settings.ntfy_topic
+                    ))
+                } else {
+                    let r = recipient_email
+                        .ok_or_else(|| anyhow::anyhow!("missing recipient email"))?;
+                    Ok(format!("Email enviado a {r}"))
+                }
+            }
+        }
+
+        let storage = Storage::open_in_memory()?;
+        let rule = storage.add_rule(NewWatchRule {
+            group_name: "Muros".into(),
+            recipient_email: String::new(),
+            tracking_description: "Cena o encuesta".into(),
+            digest_hour: 21,
+            digest_minute: 30,
+        })?;
+
+        let ntfy = Arc::new(ChannelStub {
+            channel: "ntfy",
+            digests: AtomicUsize::new(0),
+            tests: AtomicUsize::new(0),
+        });
+        let smtp = Arc::new(ChannelStub {
+            channel: "smtp",
+            digests: AtomicUsize::new(0),
+            tests: AtomicUsize::new(0),
+        });
+        let multi = Arc::new(MultiNotifier::with_notifiers(ntfy.clone(), smtp.clone()));
+        let pipeline = DigestPipeline::new(storage.clone(), Arc::new(SmartAnalyzer::new()), multi);
+
+        // Default channel is Ntfy -> works with no recipient email
+        let test_msg = pipeline.send_test_notification(None).await?;
+        assert!(test_msg.contains("Notificación push enviada a ntfy.sh/rwd-"));
+        let sim = pipeline.simulate_poll_and_run(&rule.id, true).await?;
+        assert!(sim.email_sent);
+        assert_eq!(ntfy.digests.load(Ordering::SeqCst), 1);
+        assert_eq!(smtp.digests.load(Ordering::SeqCst), 0);
+
+        // Switch to Email -> dispatches only to SMTP
+        let mut settings = storage.get_settings()?;
+        settings.notification_channel = NotificationChannel::Email;
+        storage.save_settings(&settings)?;
+        let test_msg = pipeline
+            .send_test_notification(Some("aroukig@gmail.com"))
+            .await?;
+        assert_eq!(test_msg, "Email enviado a aroukig@gmail.com");
+        pipeline.simulate_poll_and_run(&rule.id, true).await?;
+        assert_eq!(ntfy.digests.load(Ordering::SeqCst), 1);
+        assert_eq!(smtp.digests.load(Ordering::SeqCst), 1);
+
+        // Switch to Both -> dispatches to both
+        settings.notification_channel = NotificationChannel::Both;
+        storage.save_settings(&settings)?;
+        let test_msg = pipeline
+            .send_test_notification(Some("aroukig@gmail.com"))
+            .await?;
+        assert!(test_msg.contains("Notificación push enviada a ntfy.sh/rwd-"));
+        assert!(test_msg.contains("Email enviado a aroukig@gmail.com"));
+        pipeline.simulate_poll_and_run(&rule.id, true).await?;
+        assert_eq!(ntfy.digests.load(Ordering::SeqCst), 2);
+        assert_eq!(smtp.digests.load(Ordering::SeqCst), 2);
         Ok(())
     }
 }

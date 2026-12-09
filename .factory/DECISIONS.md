@@ -20,3 +20,12 @@
   2. Detect native WhatsApp poll messages (`pollCreationMessage*`) directly in Rust (**0 tokens**).
   3. Strip noise/short acknowledgements and compact remaining messages into `[Author]: text` lines before calling a lightweight model (Gemini Flash / Ollama / OpenAI-compatible).
 - **Consequences**: Drastically reduces token cost while never missing a native WhatsApp poll.
+
+## ADR-004: Zero-Config `ntfy.sh` Default + Free SMTP Presets
+- **Status**: Accepted
+- **Context**: Requiring users to set up Gmail App Passwords or SMTP credentials before receiving their first alert adds onboarding friction.
+- **Decision**:
+  1. Default `AppSettings::notification_channel` to `ntfy` (`https://ntfy.sh`) with an automatically generated, persisted, unguessable `rwd-<12hex>` topic so push alerts work out-of-the-box with zero accounts or passwords.
+  2. Dispatch notifications through `MultiNotifier` supporting `ntfy`, `email`, or `both`, and make `recipient_email` optional when creating rules in `ntfy` mode.
+  3. Keep full SMTP support with 1-click UI presets for free tiers (Brevo, Resend, Gmail App Password, custom) and optional `RWD_SMTP_*` environment variable fallbacks for headless/24x7 server deployments.
+- **Consequences**: First-run time-to-alert drops to seconds with zero credential setup, while power users and cloud deployments retain full email and dual-channel delivery.

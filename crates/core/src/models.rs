@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WatchRule {
@@ -16,6 +17,7 @@ pub struct WatchRule {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewWatchRule {
     pub group_name: String,
+    #[serde(default)]
     pub recipient_email: String,
     pub tracking_description: String,
     #[serde(default = "default_digest_hour")]
@@ -44,6 +46,42 @@ pub struct StoredMessage {
     pub timestamp: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationChannel {
+    #[default]
+    Ntfy,
+    Email,
+    Both,
+}
+
+impl NotificationChannel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ntfy => "ntfy",
+            Self::Email => "email",
+            Self::Both => "both",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Self {
+        match raw.trim() {
+            "email" => Self::Email,
+            "both" => Self::Both,
+            _ => Self::Ntfy,
+        }
+    }
+}
+
+pub fn default_ntfy_server_url() -> String {
+    "https://ntfy.sh".to_string()
+}
+
+pub fn generate_ntfy_topic() -> String {
+    let simple = Uuid::new_v4().simple().to_string();
+    format!("rwd-{}", &simple[..12])
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LlmProviderKind {
@@ -55,6 +93,12 @@ pub enum LlmProviderKind {
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppSettings {
+    #[serde(default)]
+    pub notification_channel: NotificationChannel,
+    #[serde(default = "default_ntfy_server_url")]
+    pub ntfy_server_url: String,
+    #[serde(default = "generate_ntfy_topic")]
+    pub ntfy_topic: String,
     pub smtp_host: String,
     pub smtp_port: u16,
     pub smtp_username: String,
@@ -69,6 +113,9 @@ pub struct AppSettings {
 impl std::fmt::Debug for AppSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AppSettings")
+            .field("notification_channel", &self.notification_channel)
+            .field("ntfy_server_url", &self.ntfy_server_url)
+            .field("ntfy_topic", &self.ntfy_topic)
             .field("smtp_host", &self.smtp_host)
             .field("smtp_port", &self.smtp_port)
             .field("smtp_username", &self.smtp_username)
@@ -85,6 +132,9 @@ impl std::fmt::Debug for AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            notification_channel: NotificationChannel::Ntfy,
+            ntfy_server_url: default_ntfy_server_url(),
+            ntfy_topic: generate_ntfy_topic(),
             smtp_host: "smtp.gmail.com".to_string(),
             smtp_port: 587,
             smtp_username: String::new(),
@@ -101,6 +151,9 @@ impl Default for AppSettings {
 /// Safe projection of `AppSettings` that never exposes raw secrets over HTTP.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PublicSettings {
+    pub notification_channel: NotificationChannel,
+    pub ntfy_server_url: String,
+    pub ntfy_topic: String,
     pub smtp_host: String,
     pub smtp_port: u16,
     pub smtp_username: String,
@@ -115,6 +168,9 @@ pub struct PublicSettings {
 impl From<&AppSettings> for PublicSettings {
     fn from(s: &AppSettings) -> Self {
         Self {
+            notification_channel: s.notification_channel,
+            ntfy_server_url: s.ntfy_server_url.clone(),
+            ntfy_topic: s.ntfy_topic.clone(),
             smtp_host: s.smtp_host.clone(),
             smtp_port: s.smtp_port,
             smtp_username: s.smtp_username.clone(),

@@ -6,7 +6,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use whatsapp_digest_core::{
     AppSettings, ConnectionStatus, DigestPipeline, KnownGroup, LlmProviderKind, NewWatchRule,
-    PublicSettings, Storage, WhatsAppBridge,
+    NotificationChannel, PublicSettings, Storage, WhatsAppBridge, default_ntfy_server_url,
 };
 
 #[derive(Clone)]
@@ -45,12 +45,30 @@ struct TestEmailResponse {
     recipient: String,
 }
 
+#[derive(Deserialize, Default)]
+struct TestNotificationPayload {
+    #[serde(default)]
+    recipient: Option<String>,
+}
+
+#[derive(Serialize)]
+struct TestNotificationResponse {
+    ok: bool,
+    message: String,
+}
+
 fn default_true() -> bool {
     true
 }
 
 #[derive(Deserialize)]
 struct UpdateSettingsPayload {
+    #[serde(default)]
+    notification_channel: Option<NotificationChannel>,
+    #[serde(default)]
+    ntfy_server_url: Option<String>,
+    #[serde(default)]
+    ntfy_topic: Option<String>,
     smtp_host: String,
     smtp_port: u16,
     smtp_username: String,
@@ -88,6 +106,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/rules/{id}/simulate", post(simulate_rule))
         .route("/api/settings", get(get_settings).put(update_settings))
         .route("/api/settings/test-email", post(send_test_email))
+        .route(
+            "/api/settings/test-notification",
+            post(send_test_notification),
+        )
         .route("/api/logs", get(list_logs))
         .with_state(state)
 }
@@ -114,17 +136,29 @@ async fn create_rule(
     State(state): State<AppState>,
     Json(payload): Json<NewWatchRule>,
 ) -> Result<(StatusCode, Json<whatsapp_digest_core::WatchRule>), (StatusCode, Json<ApiError>)> {
-    if payload.group_name.trim().is_empty()
-        || payload.recipient_email.trim().is_empty()
-        || payload.tracking_description.trim().is_empty()
-    {
+    if payload.group_name.trim().is_empty() || payload.tracking_description.trim().is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(ApiError {
-                error: "Debes completar el grupo, el correo y la descripción.".to_string(),
+                error: "Debes completar el nombre del grupo y qué quieres detectar.".to_string(),
             }),
         ));
     }
+
+    let settings = state.storage.get_settings().map_err(internal_error)?;
+    let requires_email = matches!(
+        settings.notification_channel,
+        NotificationChannel::Email | NotificationChannel::Both
+    );
+    if requires_email && payload.recipient_email.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiError {
+                error: "Debes indicar un correo destino cuando el canal incluye Email.".to_string(),
+            }),
+        ));
+    }
+
     let rule = state.storage.add_rule(payload).map_err(internal_error)?;
     Ok((StatusCode::CREATED, Json(rule)))
 }
@@ -184,7 +218,21 @@ async fn update_settings(
     Json(payload): Json<UpdateSettingsPayload>,
 ) -> Result<Json<PublicSettings>, (StatusCode, Json<ApiError>)> {
     let existing = state.storage.get_settings().map_err(internal_error)?;
+    let ntfy_server_url = match payload.ntfy_server_url {
+        Some(url) if !url.trim().is_empty() => url.trim().trim_end_matches('/').to_string(),
+        _ if !existing.ntfy_server_url.trim().is_empty() => existing.ntfy_server_url,
+        _ => default_ntfy_server_url(),
+    };
+    let ntfy_topic = match payload.ntfy_topic {
+        Some(topic) if !topic.trim().is_empty() => topic.trim().to_string(),
+        _ => existing.ntfy_topic,
+    };
     let updated = AppSettings {
+        notification_channel: payload
+            .notification_channel
+            .unwrap_or(existing.notification_channel),
+        ntfy_server_url,
+        ntfy_topic,
         smtp_host: payload.smtp_host.trim().to_string(),
         smtp_port: payload.smtp_port,
         smtp_username: payload.smtp_username.trim().to_string(),
@@ -232,6 +280,23 @@ async fn send_test_email(
     }))
 }
 
+async fn send_test_notification(
+    State(state): State<AppState>,
+    Json(payload): Json<TestNotificationPayload>,
+) -> Result<Json<TestNotificationResponse>, (StatusCode, Json<ApiError>)> {
+    let recipient_opt = payload
+        .recipient
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let message = state
+        .pipeline
+        .send_test_notification(recipient_opt)
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(TestNotificationResponse { ok: true, message }))
+}
+
 async fn list_logs(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<whatsapp_digest_core::DigestLogEntry>>, (StatusCode, Json<ApiError>)> {
@@ -261,6 +326,7 @@ mod tests {
     struct MockNotifier {
         digest_calls: AtomicUsize,
         test_calls: AtomicUsize,
+        test_notif_calls: AtomicUsize,
     }
 
     #[async_trait]
@@ -279,6 +345,30 @@ mod tests {
             self.test_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+
+        async fn send_test_notification(
+            &self,
+            recipient_email: Option<&str>,
+            settings: &AppSettings,
+        ) -> Result<String> {
+            self.test_notif_calls.fetch_add(1, Ordering::SeqCst);
+            match settings.notification_channel {
+                NotificationChannel::Ntfy => Ok(format!(
+                    "Notificación push enviada a {}/{}",
+                    settings.ntfy_server_url, settings.ntfy_topic
+                )),
+                NotificationChannel::Email => Ok(format!(
+                    "Email de prueba enviado a {}",
+                    recipient_email.unwrap_or("desconocido")
+                )),
+                NotificationChannel::Both => Ok(format!(
+                    "Push enviado a {}/{} y email enviado a {}",
+                    settings.ntfy_server_url,
+                    settings.ntfy_topic,
+                    recipient_email.unwrap_or("desconocido")
+                )),
+            }
+        }
     }
 
     fn test_app() -> (Router, Arc<MockNotifier>) {
@@ -287,6 +377,7 @@ mod tests {
         let notifier = Arc::new(MockNotifier {
             digest_calls: AtomicUsize::new(0),
             test_calls: AtomicUsize::new(0),
+            test_notif_calls: AtomicUsize::new(0),
         });
         let pipeline = DigestPipeline::new(
             storage.clone(),
@@ -573,5 +664,145 @@ mod tests {
         assert_eq!(ok_test_json["ok"], true);
         assert_eq!(ok_test_json["recipient"], "tu@gmail.com");
         assert_eq!(notifier.test_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn default_ntfy_settings_rule_without_email_and_test_notification() {
+        let (app, notifier) = test_app();
+
+        // Default GET /api/settings returns notification_channel == "ntfy" with stable auto-generated rwd-* topic
+        let get1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get1.status(), StatusCode::OK);
+        let s1: Value = serde_json::from_str(&read_body_string(get1).await).unwrap();
+        assert_eq!(s1["notification_channel"], "ntfy");
+        assert_eq!(s1["ntfy_server_url"], "https://ntfy.sh");
+        let topic1 = s1["ntfy_topic"].as_str().unwrap().to_string();
+        assert!(topic1.starts_with("rwd-"), "topic was {topic1}");
+        assert!(s1.get("smtp_password").is_none());
+        assert!(s1.get("llm_api_key").is_none());
+
+        // Second GET returns the exact same persisted topic
+        let get2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let s2: Value = serde_json::from_str(&read_body_string(get2).await).unwrap();
+        assert_eq!(s2["ntfy_topic"], topic1);
+
+        // Creating a rule WITHOUT recipient_email succeeds in default ntfy mode
+        let create_no_email = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/rules")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "group_name": "Amigos de Muros",
+                            "tracking_description": "Cenas o encuestas"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_no_email.status(), StatusCode::CREATED);
+        let created: Value =
+            serde_json::from_str(&read_body_string(create_no_email).await).unwrap();
+        assert_eq!(created["recipient_email"], "");
+
+        // POST /api/settings/test-notification works without a recipient in ntfy mode
+        let notif_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/settings/test-notification")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(notif_res.status(), StatusCode::OK);
+        let notif_json: Value = serde_json::from_str(&read_body_string(notif_res).await).unwrap();
+        assert_eq!(notif_json["ok"], true);
+        assert!(notif_json["message"].as_str().unwrap().contains(&topic1));
+        assert_eq!(notifier.test_notif_calls.load(Ordering::SeqCst), 1);
+
+        // PUT /api/settings with blank ntfy_topic preserves existing topic and switches to email
+        let put_email = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "notification_channel": "email",
+                            "ntfy_server_url": "https://ntfy.sh",
+                            "ntfy_topic": "   ",
+                            "smtp_host": "smtp-relay.brevo.com",
+                            "smtp_port": 587,
+                            "smtp_username": "user@brevo.com",
+                            "smtp_password": "secret-brevo-password",
+                            "smtp_from": "alerts@example.com",
+                            "llm_provider": "polls_only",
+                            "llm_api_key": null,
+                            "llm_model": "gemini-2.5-flash",
+                            "llm_base_url": "http://127.0.0.1:11434/v1"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_email.status(), StatusCode::OK);
+        let put_raw = read_body_string(put_email).await;
+        assert!(!put_raw.contains("secret-brevo-password"));
+        let put_json: Value = serde_json::from_str(&put_raw).unwrap();
+        assert_eq!(put_json["notification_channel"], "email");
+        assert_eq!(put_json["ntfy_topic"], topic1);
+        assert_eq!(put_json["has_smtp_password"], true);
+
+        // Now that channel is "email", creating a rule without recipient_email is rejected
+        let rejected = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/rules")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "group_name": "Familia",
+                            "recipient_email": "  ",
+                            "tracking_description": "Comidas"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
     }
 }

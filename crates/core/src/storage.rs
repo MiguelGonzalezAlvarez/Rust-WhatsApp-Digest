@@ -7,8 +7,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 use crate::models::{
-    AppSettings, DigestLogEntry, KnownGroup, LlmProviderKind, NewWatchRule, StoredMessage,
-    WatchRule,
+    AppSettings, DigestLogEntry, KnownGroup, LlmProviderKind, NewWatchRule, NotificationChannel,
+    StoredMessage, WatchRule, default_ntfy_server_url, generate_ntfy_topic,
 };
 
 #[derive(Clone)]
@@ -84,6 +84,9 @@ impl Storage {
 
             CREATE TABLE IF NOT EXISTS app_settings (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                notification_channel TEXT NOT NULL DEFAULT 'ntfy',
+                ntfy_server_url TEXT NOT NULL DEFAULT 'https://ntfy.sh',
+                ntfy_topic TEXT NOT NULL DEFAULT '',
                 smtp_host TEXT NOT NULL,
                 smtp_port INTEGER NOT NULL,
                 smtp_username TEXT NOT NULL,
@@ -99,6 +102,7 @@ impl Storage {
         .context("failed to initialize database schema")?;
 
         Self::migrate_digest_logs_is_scheduled(&conn)?;
+        Self::migrate_app_settings_ntfy_columns(&conn)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -118,6 +122,37 @@ impl Storage {
                 [],
             )
             .context("failed to migrate digest_logs.is_scheduled column")?;
+        }
+        Ok(())
+    }
+
+    fn migrate_app_settings_ntfy_columns(conn: &Connection) -> Result<()> {
+        let mut stmt = conn.prepare("PRAGMA table_info(app_settings)")?;
+        let existing_cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        let migrations = [
+            (
+                "notification_channel",
+                "ALTER TABLE app_settings ADD COLUMN notification_channel TEXT NOT NULL DEFAULT 'ntfy'",
+            ),
+            (
+                "ntfy_server_url",
+                "ALTER TABLE app_settings ADD COLUMN ntfy_server_url TEXT NOT NULL DEFAULT 'https://ntfy.sh'",
+            ),
+            (
+                "ntfy_topic",
+                "ALTER TABLE app_settings ADD COLUMN ntfy_topic TEXT NOT NULL DEFAULT ''",
+            ),
+        ];
+
+        for (col, sql) in migrations {
+            if !existing_cols.iter().any(|c| c == col) {
+                conn.execute(sql, [])
+                    .with_context(|| format!("failed to migrate app_settings.{col} column"))?;
+            }
         }
         Ok(())
     }
@@ -388,36 +423,107 @@ impl Storage {
         let conn = self.lock_conn()?;
         let row = conn
             .query_row(
-                "SELECT smtp_host, smtp_port, smtp_username, smtp_password, smtp_from,
+                "SELECT notification_channel, ntfy_server_url, ntfy_topic,
+                        smtp_host, smtp_port, smtp_username, smtp_password, smtp_from,
                         llm_provider, llm_api_key, llm_model, llm_base_url
                  FROM app_settings WHERE id = 1",
                 [],
                 |row| {
-                    let provider_raw: String = row.get(5)?;
+                    let channel_raw: String = row.get(0)?;
+                    let provider_raw: String = row.get(8)?;
                     let llm_provider = match provider_raw.as_str() {
                         "open_ai_compatible" => LlmProviderKind::OpenAiCompatible,
                         "polls_only" => LlmProviderKind::PollsOnly,
                         _ => LlmProviderKind::GeminiFlash,
                     };
                     Ok(AppSettings {
-                        smtp_host: row.get(0)?,
-                        smtp_port: row.get::<_, i64>(1)? as u16,
-                        smtp_username: row.get(2)?,
-                        smtp_password: row.get(3)?,
-                        smtp_from: row.get(4)?,
+                        notification_channel: NotificationChannel::from_db_str(&channel_raw),
+                        ntfy_server_url: row.get(1)?,
+                        ntfy_topic: row.get(2)?,
+                        smtp_host: row.get(3)?,
+                        smtp_port: row.get::<_, i64>(4)? as u16,
+                        smtp_username: row.get(5)?,
+                        smtp_password: row.get(6)?,
+                        smtp_from: row.get(7)?,
                         llm_provider,
-                        llm_api_key: row.get(6)?,
-                        llm_model: row.get(7)?,
-                        llm_base_url: row.get(8)?,
+                        llm_api_key: row.get(9)?,
+                        llm_model: row.get(10)?,
+                        llm_base_url: row.get(11)?,
                     })
                 },
             )
             .optional()?;
-        Ok(row.unwrap_or_default())
+
+        let mut settings = match row {
+            Some(mut existing) => {
+                let mut needs_persist = false;
+                if existing.ntfy_server_url.trim().is_empty() {
+                    existing.ntfy_server_url = default_ntfy_server_url();
+                    needs_persist = true;
+                }
+                if existing.ntfy_topic.trim().is_empty() {
+                    existing.ntfy_topic = generate_ntfy_topic();
+                    needs_persist = true;
+                }
+                if needs_persist {
+                    Self::save_settings_with_conn(&conn, &existing)?;
+                }
+                existing
+            }
+            None => {
+                let defaults = AppSettings::default();
+                Self::save_settings_with_conn(&conn, &defaults)?;
+                defaults
+            }
+        };
+
+        Self::apply_smtp_env_fallbacks(&mut settings);
+        Ok(settings)
+    }
+
+    fn apply_smtp_env_fallbacks(settings: &mut AppSettings) {
+        let db_has_no_smtp_creds =
+            settings.smtp_username.trim().is_empty() && settings.smtp_password.is_empty();
+
+        if (settings.smtp_host.trim().is_empty() || db_has_no_smtp_creds)
+            && let Ok(val) = std::env::var("RWD_SMTP_HOST")
+            && !val.trim().is_empty()
+        {
+            settings.smtp_host = val.trim().to_string();
+        }
+        if (settings.smtp_port == 0 || db_has_no_smtp_creds)
+            && let Ok(val) = std::env::var("RWD_SMTP_PORT")
+            && let Ok(port) = val.trim().parse::<u16>()
+            && port > 0
+        {
+            settings.smtp_port = port;
+        }
+        if settings.smtp_username.trim().is_empty()
+            && let Ok(val) = std::env::var("RWD_SMTP_USERNAME")
+            && !val.trim().is_empty()
+        {
+            settings.smtp_username = val.trim().to_string();
+        }
+        if settings.smtp_password.is_empty()
+            && let Ok(val) = std::env::var("RWD_SMTP_PASSWORD")
+            && !val.is_empty()
+        {
+            settings.smtp_password = val;
+        }
+        if settings.smtp_from.trim().is_empty()
+            && let Ok(val) = std::env::var("RWD_SMTP_FROM")
+            && !val.trim().is_empty()
+        {
+            settings.smtp_from = val.trim().to_string();
+        }
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
         let conn = self.lock_conn()?;
+        Self::save_settings_with_conn(&conn, settings)
+    }
+
+    fn save_settings_with_conn(conn: &Connection, settings: &AppSettings) -> Result<()> {
         let provider = match settings.llm_provider {
             LlmProviderKind::GeminiFlash => "gemini_flash",
             LlmProviderKind::OpenAiCompatible => "open_ai_compatible",
@@ -425,9 +531,12 @@ impl Storage {
         };
         conn.execute(
             "INSERT INTO app_settings
-             (id, smtp_host, smtp_port, smtp_username, smtp_password, smtp_from, llm_provider, llm_api_key, llm_model, llm_base_url)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             (id, notification_channel, ntfy_server_url, ntfy_topic, smtp_host, smtp_port, smtp_username, smtp_password, smtp_from, llm_provider, llm_api_key, llm_model, llm_base_url)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
+               notification_channel = excluded.notification_channel,
+               ntfy_server_url = excluded.ntfy_server_url,
+               ntfy_topic = excluded.ntfy_topic,
                smtp_host = excluded.smtp_host,
                smtp_port = excluded.smtp_port,
                smtp_username = excluded.smtp_username,
@@ -438,6 +547,9 @@ impl Storage {
                llm_model = excluded.llm_model,
                llm_base_url = excluded.llm_base_url",
             params![
+                settings.notification_channel.as_str(),
+                settings.ntfy_server_url,
+                settings.ntfy_topic,
                 settings.smtp_host,
                 i64::from(settings.smtp_port),
                 settings.smtp_username,
@@ -570,6 +682,84 @@ mod tests {
         assert_eq!(logs.len(), 3);
         assert!(logs.iter().any(|l| l.id == "sched-1" && l.is_scheduled));
         assert!(logs.iter().any(|l| l.id == "manual-1" && !l.is_scheduled));
+        Ok(())
+    }
+
+    #[test]
+    fn default_settings_auto_generate_and_persist_stable_ntfy_topic() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("settings.db");
+
+        let first_topic = {
+            let store = Storage::open(&db_path)?;
+            let first = store.get_settings()?;
+            assert_eq!(first.notification_channel, NotificationChannel::Ntfy);
+            assert_eq!(first.ntfy_server_url, "https://ntfy.sh");
+            assert!(first.ntfy_topic.starts_with("rwd-"));
+            assert_eq!(first.ntfy_topic.len(), 16); // "rwd-" + 12 hex chars
+
+            // Second call returns the exact same topic
+            let second = store.get_settings()?;
+            assert_eq!(second.ntfy_topic, first.ntfy_topic);
+            first.ntfy_topic
+        };
+
+        // Reopening the DB keeps the same persisted topic
+        let reopened = Storage::open(&db_path)?;
+        let loaded = reopened.get_settings()?;
+        assert_eq!(loaded.ntfy_topic, first_topic);
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_legacy_app_settings_and_populates_empty_ntfy_topic() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("legacy_settings.db");
+
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(
+                "CREATE TABLE app_settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    smtp_host TEXT NOT NULL,
+                    smtp_port INTEGER NOT NULL,
+                    smtp_username TEXT NOT NULL,
+                    smtp_password TEXT NOT NULL,
+                    smtp_from TEXT NOT NULL,
+                    llm_provider TEXT NOT NULL,
+                    llm_api_key TEXT NOT NULL,
+                    llm_model TEXT NOT NULL,
+                    llm_base_url TEXT NOT NULL
+                );
+                INSERT INTO app_settings VALUES (
+                    1, 'smtp.gmail.com', 587, 'user@gmail.com', 'secret', 'user@gmail.com',
+                    'gemini_flash', 'api-key', 'gemini-2.5-flash', 'http://127.0.0.1:11434/v1'
+                );",
+            )?;
+        }
+
+        let store = Storage::open(&db_path)?;
+        let s1 = store.get_settings()?;
+        assert_eq!(s1.notification_channel, NotificationChannel::Ntfy);
+        assert_eq!(s1.ntfy_server_url, "https://ntfy.sh");
+        assert!(s1.ntfy_topic.starts_with("rwd-"));
+        assert_eq!(s1.smtp_username, "user@gmail.com");
+
+        // Debug must still redact secrets
+        let dbg = format!("{s1:?}");
+        assert!(!dbg.contains("secret"));
+        assert!(!dbg.contains("api-key"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        // Persisted topic stays stable on subsequent reads
+        let s2 = store.get_settings()?;
+        assert_eq!(s2.ntfy_topic, s1.ntfy_topic);
+
+        // NewWatchRule deserializes without recipient_email
+        let parsed: NewWatchRule = serde_json::from_str(
+            r#"{"group_name":"Muros","tracking_description":"Cenas y encuestas"}"#,
+        )?;
+        assert_eq!(parsed.recipient_email, "");
         Ok(())
     }
 }

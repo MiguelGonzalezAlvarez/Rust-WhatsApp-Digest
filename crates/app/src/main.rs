@@ -8,7 +8,7 @@ use anyhow::Result;
 use clap::Parser;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
-use whatsapp_digest_core::{DigestPipeline, SmartAnalyzer, SmtpNotifier, Storage, WhatsAppBridge};
+use whatsapp_digest_core::{DigestPipeline, MultiNotifier, SmartAnalyzer, Storage, WhatsAppBridge};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -60,7 +60,7 @@ async fn main() -> Result<()> {
     let pipeline = DigestPipeline::new(
         storage.clone(),
         Arc::new(SmartAnalyzer::new()),
-        Arc::new(SmtpNotifier),
+        Arc::new(MultiNotifier::new()),
     );
     pipeline.spawn_scheduler();
 

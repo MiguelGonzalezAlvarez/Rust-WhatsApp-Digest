@@ -1,10 +1,13 @@
-use anyhow::{Context, Result, bail};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use lettre::message::{MultiPart, SinglePart, header::ContentType};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
-use crate::models::{AppSettings, DigestDecision, WatchRule};
+use crate::models::{AppSettings, DigestDecision, NotificationChannel, WatchRule};
 
 #[async_trait]
 pub trait EmailNotifier: Send + Sync {
@@ -16,6 +19,19 @@ pub trait EmailNotifier: Send + Sync {
     ) -> Result<()>;
 
     async fn send_test_email(&self, recipient: &str, settings: &AppSettings) -> Result<()>;
+
+    async fn send_test_notification(
+        &self,
+        recipient_email: Option<&str>,
+        settings: &AppSettings,
+    ) -> Result<String> {
+        let recipient = recipient_email
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .ok_or_else(|| anyhow!("recipient email address cannot be empty"))?;
+        self.send_test_email(recipient, settings).await?;
+        Ok(format!("Email enviado a {recipient}"))
+    }
 }
 
 pub struct SmtpNotifier;
@@ -231,6 +247,280 @@ impl EmailNotifier for SmtpNotifier {
     }
 }
 
+/// Zero-credential push notifier powered by open-source `ntfy.sh` (or any self-hosted ntfy server).
+pub struct NtfyNotifier {
+    client: reqwest::Client,
+}
+
+impl Default for NtfyNotifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NtfyNotifier {
+    pub fn new() -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_default();
+        Self { client }
+    }
+
+    pub fn build_topic_url(settings: &AppSettings) -> Result<String> {
+        let server = settings.ntfy_server_url.trim().trim_end_matches('/');
+        if server.is_empty() {
+            bail!("ntfy server URL cannot be empty");
+        }
+        if !server.starts_with("https://") && !server.starts_with("http://") {
+            bail!("ntfy server URL must start with http:// or https://");
+        }
+
+        let topic = settings.ntfy_topic.trim();
+        if topic.is_empty() {
+            bail!("ntfy topic cannot be empty");
+        }
+        if topic.contains('/') || topic.chars().any(char::is_whitespace) {
+            bail!("ntfy topic cannot contain spaces or slashes");
+        }
+
+        Ok(format!("{server}/{topic}"))
+    }
+
+    pub fn display_topic_target(url: &str) -> String {
+        url.strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))
+            .unwrap_or(url)
+            .to_string()
+    }
+
+    pub fn format_title(rule: &WatchRule, decision: &DigestDecision) -> String {
+        let raw = if decision.polls_detected > 0 {
+            format!("[WhatsApp Digest] Encuesta en {}", rule.group_name)
+        } else {
+            format!("[WhatsApp Digest] Novedad en {}", rule.group_name)
+        };
+        sanitize_header_value(&raw)
+    }
+
+    pub fn format_priority(decision: &DigestDecision) -> &'static str {
+        if decision.polls_detected > 0 {
+            "high"
+        } else {
+            "default"
+        }
+    }
+
+    pub fn format_tags(decision: &DigestDecision) -> &'static str {
+        if decision.polls_detected > 0 {
+            "bar_chart,bell"
+        } else {
+            "bell"
+        }
+    }
+
+    pub fn format_body(rule: &WatchRule, decision: &DigestDecision) -> String {
+        let mut out = format!(
+            "Grupo: {}\nCriterio: {}\n\n{}",
+            rule.group_name, rule.tracking_description, decision.summary
+        );
+        if !decision.action_items.is_empty() {
+            out.push_str("\n\nAcciones / Encuestas:");
+            for item in &decision.action_items {
+                out.push_str(&format!("\n- {item}"));
+            }
+        }
+        out
+    }
+
+    pub fn format_test_title() -> &'static str {
+        "[WhatsApp Digest] Notificacion de prueba"
+    }
+
+    pub fn format_test_body() -> &'static str {
+        "¡Hola! Las notificaciones push de Rust-WhatsApp-Digest están activas. Recibirás aquí tus resúmenes diarios de WhatsApp."
+    }
+
+    async fn post_ntfy(
+        &self,
+        url: &str,
+        title: &str,
+        priority: &str,
+        tags: &str,
+        body: String,
+    ) -> Result<()> {
+        let response = self
+            .client
+            .post(url)
+            .header("Title", title)
+            .header("Priority", priority)
+            .header("Tags", tags)
+            .body(body)
+            .send()
+            .await
+            .context("failed to send ntfy push notification")?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let err_body = response.text().await.unwrap_or_default();
+            bail!("ntfy server returned HTTP {status}: {err_body}");
+        }
+        Ok(())
+    }
+}
+
+/// Ensures HTTP header values (such as `Title`) only contain visible ASCII characters.
+fn sanitize_header_value(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            'á' | 'à' | 'ä' | 'â' => out.push('a'),
+            'Á' | 'À' | 'Ä' | 'Â' => out.push('A'),
+            'é' | 'è' | 'ë' | 'ê' => out.push('e'),
+            'É' | 'È' | 'Ë' | 'Ê' => out.push('E'),
+            'í' | 'ì' | 'ï' | 'î' => out.push('i'),
+            'Í' | 'Ì' | 'Ï' | 'Î' => out.push('I'),
+            'ó' | 'ò' | 'ö' | 'ô' => out.push('o'),
+            'Ó' | 'Ò' | 'Ö' | 'Ô' => out.push('O'),
+            'ú' | 'ù' | 'ü' | 'û' => out.push('u'),
+            'Ú' | 'Ù' | 'Ü' | 'Û' => out.push('U'),
+            'ñ' => out.push('n'),
+            'Ñ' => out.push('N'),
+            'ç' => out.push('c'),
+            'Ç' => out.push('C'),
+            c if c.is_ascii() && (c == ' ' || c.is_ascii_graphic()) => out.push(c),
+            _ => {}
+        }
+    }
+    out.trim().to_string()
+}
+
+#[async_trait]
+impl EmailNotifier for NtfyNotifier {
+    async fn send_digest(
+        &self,
+        rule: &WatchRule,
+        decision: &DigestDecision,
+        settings: &AppSettings,
+    ) -> Result<()> {
+        let url = Self::build_topic_url(settings)?;
+        let title = Self::format_title(rule, decision);
+        let priority = Self::format_priority(decision);
+        let tags = Self::format_tags(decision);
+        let body = Self::format_body(rule, decision);
+        self.post_ntfy(&url, &title, priority, tags, body).await
+    }
+
+    async fn send_test_email(&self, _recipient: &str, _settings: &AppSettings) -> Result<()> {
+        bail!("NtfyNotifier does not send emails; use SmtpNotifier or MultiNotifier")
+    }
+
+    async fn send_test_notification(
+        &self,
+        _recipient_email: Option<&str>,
+        settings: &AppSettings,
+    ) -> Result<String> {
+        let url = Self::build_topic_url(settings)?;
+        self.post_ntfy(
+            &url,
+            Self::format_test_title(),
+            "default",
+            "white_check_mark",
+            Self::format_test_body().to_string(),
+        )
+        .await?;
+        Ok(format!(
+            "Notificación push enviada a {}",
+            Self::display_topic_target(&url)
+        ))
+    }
+}
+
+/// Dispatches digests and test notifications across `ntfy.sh`, Email SMTP, or both
+/// according to `AppSettings::notification_channel`.
+pub struct MultiNotifier {
+    ntfy: Arc<dyn EmailNotifier>,
+    smtp: Arc<dyn EmailNotifier>,
+}
+
+impl Default for MultiNotifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MultiNotifier {
+    pub fn new() -> Self {
+        Self {
+            ntfy: Arc::new(NtfyNotifier::new()),
+            smtp: Arc::new(SmtpNotifier),
+        }
+    }
+
+    pub fn with_notifiers(ntfy: Arc<dyn EmailNotifier>, smtp: Arc<dyn EmailNotifier>) -> Self {
+        Self { ntfy, smtp }
+    }
+}
+
+#[async_trait]
+impl EmailNotifier for MultiNotifier {
+    async fn send_digest(
+        &self,
+        rule: &WatchRule,
+        decision: &DigestDecision,
+        settings: &AppSettings,
+    ) -> Result<()> {
+        match settings.notification_channel {
+            NotificationChannel::Ntfy => self.ntfy.send_digest(rule, decision, settings).await,
+            NotificationChannel::Email => self.smtp.send_digest(rule, decision, settings).await,
+            NotificationChannel::Both => {
+                let ntfy_res = self.ntfy.send_digest(rule, decision, settings).await;
+                let smtp_res = self.smtp.send_digest(rule, decision, settings).await;
+                match (ntfy_res, smtp_res) {
+                    (Ok(()), Ok(())) => Ok(()),
+                    (Err(n), Err(s)) => bail!("ntfy error: {n:#}; email error: {s:#}"),
+                    (Err(n), Ok(())) => Err(n.context("ntfy delivery failed (email succeeded)")),
+                    (Ok(()), Err(s)) => Err(s.context("email delivery failed (ntfy succeeded)")),
+                }
+            }
+        }
+    }
+
+    async fn send_test_email(&self, recipient: &str, settings: &AppSettings) -> Result<()> {
+        self.smtp.send_test_email(recipient, settings).await
+    }
+
+    async fn send_test_notification(
+        &self,
+        recipient_email: Option<&str>,
+        settings: &AppSettings,
+    ) -> Result<String> {
+        match settings.notification_channel {
+            NotificationChannel::Ntfy => {
+                self.ntfy
+                    .send_test_notification(recipient_email, settings)
+                    .await
+            }
+            NotificationChannel::Email => {
+                self.smtp
+                    .send_test_notification(recipient_email, settings)
+                    .await
+            }
+            NotificationChannel::Both => {
+                let ntfy_msg = self
+                    .ntfy
+                    .send_test_notification(recipient_email, settings)
+                    .await?;
+                let smtp_msg = self
+                    .smtp
+                    .send_test_notification(recipient_email, settings)
+                    .await?;
+                Ok(format!("{ntfy_msg} + {smtp_msg}"))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
@@ -272,5 +562,202 @@ mod tests {
 
         let err = SmtpNotifier::build_mailer(&AppSettings::default()).unwrap_err();
         assert!(err.to_string().contains("SMTP credentials"));
+    }
+
+    #[test]
+    fn ntfy_builds_url_and_rejects_invalid_config() {
+        let mut settings = AppSettings {
+            ntfy_server_url: "https://ntfy.sh/".into(),
+            ntfy_topic: "rwd-abc123def456".into(),
+            ..AppSettings::default()
+        };
+        let url = NtfyNotifier::build_topic_url(&settings).unwrap();
+        assert_eq!(url, "https://ntfy.sh/rwd-abc123def456");
+        assert_eq!(
+            NtfyNotifier::display_topic_target(&url),
+            "ntfy.sh/rwd-abc123def456"
+        );
+
+        // Empty topic rejected
+        settings.ntfy_topic = "   ".into();
+        assert!(NtfyNotifier::build_topic_url(&settings).is_err());
+
+        // Slash or whitespace in topic rejected
+        settings.ntfy_topic = "bad/topic".into();
+        assert!(NtfyNotifier::build_topic_url(&settings).is_err());
+        settings.ntfy_topic = "bad topic".into();
+        assert!(NtfyNotifier::build_topic_url(&settings).is_err());
+
+        // Empty or non-HTTP server URL rejected
+        settings.ntfy_topic = "rwd-abc123def456".into();
+        settings.ntfy_server_url = "".into();
+        assert!(NtfyNotifier::build_topic_url(&settings).is_err());
+        settings.ntfy_server_url = "ntfy.sh".into();
+        assert!(NtfyNotifier::build_topic_url(&settings).is_err());
+    }
+
+    #[test]
+    fn ntfy_formats_spanish_payload_and_ascii_safe_headers() {
+        let rule = WatchRule {
+            id: "1".into(),
+            group_name: "Peña de Año Nuevo 🎉".into(),
+            recipient_email: String::new(),
+            tracking_description: "Cena o encuesta".into(),
+            digest_hour: 21,
+            digest_minute: 30,
+            enabled: true,
+            created_at: Utc::now(),
+        };
+        let poll_decision = DigestDecision {
+            should_notify: true,
+            used_llm: false,
+            estimated_tokens: 0,
+            polls_detected: 1,
+            summary: "Se ha creado una encuesta para la cena del sábado.".into(),
+            action_items: vec!["Votar: ¿Cena el sábado? (Sí / No)".into()],
+        };
+
+        let title = NtfyNotifier::format_title(&rule, &poll_decision);
+        assert!(title.is_ascii());
+        assert!(title.contains("Encuesta en Pena de Ano Nuevo"));
+        assert_eq!(NtfyNotifier::format_priority(&poll_decision), "high");
+        assert_eq!(NtfyNotifier::format_tags(&poll_decision), "bar_chart,bell");
+
+        let body = NtfyNotifier::format_body(&rule, &poll_decision);
+        assert!(body.contains("Grupo: Peña de Año Nuevo 🎉"));
+        assert!(body.contains("Se ha creado una encuesta"));
+        assert!(body.contains("Acciones / Encuestas:"));
+        assert!(body.contains("- Votar: ¿Cena el sábado? (Sí / No)"));
+
+        let normal_decision = DigestDecision {
+            polls_detected: 0,
+            action_items: vec![],
+            ..poll_decision
+        };
+        assert_eq!(NtfyNotifier::format_priority(&normal_decision), "default");
+        assert_eq!(NtfyNotifier::format_tags(&normal_decision), "bell");
+        assert!(NtfyNotifier::format_title(&rule, &normal_decision).contains("Novedad"));
+        assert!(!NtfyNotifier::format_body(&rule, &normal_decision).contains("Acciones"));
+    }
+
+    #[tokio::test]
+    async fn multi_notifier_dispatches_ntfy_email_and_both() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct StubNotifier {
+            label: &'static str,
+            digests: AtomicUsize,
+            tests: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl EmailNotifier for StubNotifier {
+            async fn send_digest(
+                &self,
+                _rule: &WatchRule,
+                _decision: &DigestDecision,
+                _settings: &AppSettings,
+            ) -> Result<()> {
+                self.digests.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            async fn send_test_email(
+                &self,
+                _recipient: &str,
+                _settings: &AppSettings,
+            ) -> Result<()> {
+                self.tests.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            async fn send_test_notification(
+                &self,
+                recipient_email: Option<&str>,
+                settings: &AppSettings,
+            ) -> Result<String> {
+                self.tests.fetch_add(1, Ordering::SeqCst);
+                if self.label == "ntfy" {
+                    Ok(format!(
+                        "Notificación push enviada a ntfy.sh/{}",
+                        settings.ntfy_topic
+                    ))
+                } else {
+                    let r = recipient_email.unwrap_or("none");
+                    Ok(format!("Email enviado a {r}"))
+                }
+            }
+        }
+
+        let ntfy = Arc::new(StubNotifier {
+            label: "ntfy",
+            digests: AtomicUsize::new(0),
+            tests: AtomicUsize::new(0),
+        });
+        let smtp = Arc::new(StubNotifier {
+            label: "smtp",
+            digests: AtomicUsize::new(0),
+            tests: AtomicUsize::new(0),
+        });
+        let multi = MultiNotifier::with_notifiers(ntfy.clone(), smtp.clone());
+
+        let rule = WatchRule {
+            id: "1".into(),
+            group_name: "Muros".into(),
+            recipient_email: "user@example.com".into(),
+            tracking_description: "Cenas".into(),
+            digest_hour: 21,
+            digest_minute: 30,
+            enabled: true,
+            created_at: Utc::now(),
+        };
+        let decision = DigestDecision {
+            should_notify: true,
+            used_llm: false,
+            estimated_tokens: 0,
+            polls_detected: 1,
+            summary: "Encuesta".into(),
+            action_items: vec![],
+        };
+
+        // 1. Ntfy only
+        let mut settings = AppSettings {
+            notification_channel: NotificationChannel::Ntfy,
+            ntfy_topic: "rwd-111122223333".into(),
+            ..AppSettings::default()
+        };
+        multi.send_digest(&rule, &decision, &settings).await?;
+        assert_eq!(ntfy.digests.load(Ordering::SeqCst), 1);
+        assert_eq!(smtp.digests.load(Ordering::SeqCst), 0);
+        let msg = multi.send_test_notification(None, &settings).await?;
+        assert!(msg.contains("ntfy.sh/rwd-111122223333"));
+        assert_eq!(ntfy.tests.load(Ordering::SeqCst), 1);
+        assert_eq!(smtp.tests.load(Ordering::SeqCst), 0);
+
+        // 2. Email only
+        settings.notification_channel = NotificationChannel::Email;
+        multi.send_digest(&rule, &decision, &settings).await?;
+        assert_eq!(ntfy.digests.load(Ordering::SeqCst), 1);
+        assert_eq!(smtp.digests.load(Ordering::SeqCst), 1);
+        let msg = multi
+            .send_test_notification(Some("user@example.com"), &settings)
+            .await?;
+        assert!(msg.contains("Email enviado a user@example.com"));
+        assert_eq!(ntfy.tests.load(Ordering::SeqCst), 1);
+        assert_eq!(smtp.tests.load(Ordering::SeqCst), 1);
+
+        // 3. Both
+        settings.notification_channel = NotificationChannel::Both;
+        multi.send_digest(&rule, &decision, &settings).await?;
+        assert_eq!(ntfy.digests.load(Ordering::SeqCst), 2);
+        assert_eq!(smtp.digests.load(Ordering::SeqCst), 2);
+        let msg = multi
+            .send_test_notification(Some("user@example.com"), &settings)
+            .await?;
+        assert!(msg.contains("ntfy.sh/rwd-111122223333"));
+        assert!(msg.contains("Email enviado a user@example.com"));
+        assert_eq!(ntfy.tests.load(Ordering::SeqCst), 2);
+        assert_eq!(smtp.tests.load(Ordering::SeqCst), 2);
+        Ok(())
     }
 }

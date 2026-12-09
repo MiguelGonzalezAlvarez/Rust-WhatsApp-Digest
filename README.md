@@ -1,6 +1,6 @@
 # Rust-WhatsApp-Digest 🦀📩
 
-Aplicación ligera en **Rust** que funciona en segundo plano para vigilar tus grupos de WhatsApp, filtrar ruido localmente (**0 tokens** en días tranquilos), detectar encuestas nativas automáticamente y enviarte un correo diario **solo cuando haya una cena, quedada o algo importante que encaje con tu criterio**.
+Aplicación ligera en **Rust** que funciona en segundo plano para vigilar tus grupos de WhatsApp, filtrar ruido localmente (**0 tokens** en días tranquilos), detectar encuestas nativas automáticamente y avisarte (**push gratis con `ntfy.sh` sin configurar nada** o por email SMTP) **solo cuando haya una cena, quedada o algo importante que encaje con tu criterio**.
 
 Diseñada como un proyecto open-source operado bajo el enfoque de **AI Software Factory** (ciclo de 6 etapas, contexto compartido, revisión independiente e infraestructura de aprendizaje continuo).
 
@@ -8,7 +8,9 @@ Diseñada como un proyecto open-source operado bajo el enfoque de **AI Software 
 
 ## ✨ Características Principales
 
-- **Flujo en 4 pasos:** Añade un grupo y qué quieres detectar → escanea el QR de WhatsApp → configura tu correo SMTP e IA → simula una encuesta real o deja el repaso diario automático.
+- **Notificaciones listas en 10 segundos (`ntfy.sh` gratis por defecto):** No necesitas contraseñas ni cuentas. Cada instalación genera automáticamente un topic privado (`rwd-...`) en [`ntfy.sh`](https://ntfy.sh/) para recibir alertas push al instante en móvil o PC.
+- **Email SMTP opcional con presets gratuitos:** Si prefieres correo electrónico (o **Ambos**: push + email), incluye botones de 1 clic para **Brevo** (300 emails/día gratis), **Resend** (3.000/mes gratis), **Gmail** (App Password) o cualquier servidor SMTP personalizado.
+- **Flujo en 4 pasos:** Añade un grupo y qué quieres detectar → escanea el QR de WhatsApp → elige push `ntfy.sh` o email SMTP e IA → simula una encuesta real o deja el repaso diario automático.
 - **Consumo mínimo de tokens (Zero-Token Pre-Filter):**
   - Los días sin actividad o solo con ruido (*"jaja"*, *"ok"*, stickers, emojis) terminan en local con **0 tokens**.
   - Las **encuestas nativas de WhatsApp** se detectan directamente por protocolo sin gastar IA.
@@ -45,25 +47,37 @@ Rust-WhatsApp-Digest/
 cargo run --release --bin whatsapp-digest
 ```
 Se abrirá automáticamente el panel en `http://127.0.0.1:3742`:
-1. Añade tus grupos (con los accesos rápidos o escribiendo el nombre exacto), tu correo y qué quieres que detecte.
+1. Añade tus grupos (con los accesos rápidos o escribiendo el nombre exacto) y qué quieres que detecte. El correo destino es **opcional** si usas las notificaciones push gratuitas de `ntfy.sh`.
 2. Escanea el QR desde **WhatsApp → Dispositivos vinculados**.
-3. Configura tu SMTP (por ejemplo, Gmail con *Contraseña de aplicación*) y tu motor de IA (Gemini Flash, Ollama local o *Solo encuestas* a 0 tokens).
+3. En **Paso 3 (Notificaciones e IA)**, abre tu enlace privado `https://ntfy.sh/<tu-topic>` en el móvil o navegador y pulsa **Probar notificación ahora** — o elige **Email SMTP** (con presets de 1 clic para Brevo, Resend o Gmail) o **Ambos**.
 4. Verifica el flujo en un clic con los botones de **Simular encuesta** o **Ejecutar repaso de últimas 24h**.
 
-### ⚡ Prueba tu primer email en 2 minutos
-1. **Crea una Contraseña de aplicación en Gmail:** activa la verificación en 2 pasos en tu cuenta de Google, entra en `myaccount.google.com/apppasswords` y genera una clave de 16 caracteres (no uses tu contraseña normal).
-2. **Guarda y prueba tu SMTP (Paso 3):** introduce `smtp.gmail.com`, puerto `587`, tu correo Gmail y la Contraseña de aplicación, pulsa **Guardar ajustes** y luego **Probar envío de email** para confirmar al instante que el correo llega a tu bandeja.
-3. **Simula una encuesta real (Paso 4):** añade un grupo en el Paso 1 y pulsa **Simular encuesta (solo vista)** para ver la detección a **0 tokens**, o **Simular encuesta y enviar email real** para recibir un digest de ejemplo directamente en tu correo sin esperar actividad en el grupo.
+### ⚡ Prueba tu primera notificación en 30 segundos (cero contraseñas)
+1. **Abre tu canal privado `ntfy.sh` (Paso 3):** la app genera automáticamente un topic único (`rwd-...`) al iniciar. Haz clic en el enlace `https://ntfy.sh/<tu-topic>` (en tu navegador o en la app móvil gratuita de `ntfy`) y pulsa **Probar notificación ahora**.
+2. **Simula una encuesta real (Paso 4):** añade un grupo en el Paso 1 (sin necesidad de escribir correo) y pulsa **Simular encuesta (solo vista)** para comprobar la detección a **0 tokens**, o **Simular encuesta y enviar alerta real** para recibir el aviso de prueba al instante.
+
+### 📧 ¿Prefieres recibirlo por Email (gratis)?
+En el **Paso 3**, cambia el canal a **Email gratuito (Brevo / Resend) o Gmail SMTP** (o **Ambos**) y usa uno de los presets de 1 clic:
+- **Brevo (300 emails/día gratis):** `smtp-relay.brevo.com`, puerto `587`.
+- **Resend (3.000/mes gratis):** `smtp.resend.com`, puerto `587`, usuario `resend`.
+- **Gmail (Contraseña de aplicación):** `smtp.gmail.com`, puerto `587` (crea una clave de 16 letras en `myaccount.google.com/apppasswords`).
+- **SMTP personalizado:** cualquier servidor compatible con STARTTLS.
 
 ### Modo demonio silencioso (sin abrir navegador)
 ```bash
 cargo run --release --bin whatsapp-digest -- --no-browser
 ```
 
-### Modo servidor 24/7 con Docker (a futuro)
+### Modo servidor 24/7 con Docker y variables de entorno SMTP
 ```bash
 docker compose up -d
 ```
+Para despliegues 24/7 en servidor (VPS / Docker), puedes definir credenciales SMTP a nivel de servidor mediante variables de entorno; se usan automáticamente como respaldo si los campos SMTP en la base de datos están vacíos:
+- `RWD_SMTP_HOST` (ej. `smtp-relay.brevo.com` o `smtp.resend.com`)
+- `RWD_SMTP_PORT` (ej. `587`)
+- `RWD_SMTP_USERNAME`
+- `RWD_SMTP_PASSWORD`
+- `RWD_SMTP_FROM`
 
 ---
 
