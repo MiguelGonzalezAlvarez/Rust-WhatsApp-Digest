@@ -1,4 +1,6 @@
+mod autostart;
 mod server;
+mod tray;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -6,9 +8,12 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Parser;
-use tracing::info;
+use tokio::sync::watch;
+use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 use whatsapp_digest_core::{DigestPipeline, MultiNotifier, SmartAnalyzer, Storage, WhatsAppBridge};
+
+use crate::autostart::OsAutostartManager;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -28,13 +33,16 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     no_browser: bool,
 
+    /// Disable the desktop system tray icon even when running locally.
+    #[arg(long, default_value_t = false)]
+    no_tray: bool,
+
     /// Directory where SQLite databases (rules, messages, WhatsApp session) are stored.
     #[arg(long)]
     data_dir: Option<PathBuf>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
@@ -43,6 +51,7 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let explicit_data_dir = cli.data_dir.clone();
     let data_dir = cli.data_dir.unwrap_or_else(|| {
         dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
@@ -54,15 +63,11 @@ async fn main() -> Result<()> {
     let wa_session_db = data_dir.join("whatsapp_session.db");
 
     let storage = Storage::open(&app_db)?;
-    let bridge = WhatsAppBridge::new();
-    bridge.spawn(wa_session_db, storage.clone());
-
-    let pipeline = DigestPipeline::new(
-        storage.clone(),
-        Arc::new(SmartAnalyzer::new()),
-        Arc::new(MultiNotifier::new()),
-    );
-    pipeline.spawn_scheduler();
+    let autostart = Arc::new(OsAutostartManager::new(
+        cli.server,
+        cli.port,
+        explicit_data_dir,
+    ));
 
     let bind_ip = if cli.server {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED)
@@ -72,6 +77,63 @@ async fn main() -> Result<()> {
     let addr = SocketAddr::new(bind_ip, cli.port);
     let url = format!("http://127.0.0.1:{}", cli.port);
 
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let (status_rx, server_handle) = rt.block_on(async {
+        let bridge = WhatsAppBridge::new();
+        bridge.spawn(wa_session_db, storage.clone());
+        let status_rx = bridge.subscribe_status();
+
+        let pipeline = DigestPipeline::new(
+            storage.clone(),
+            Arc::new(SmartAnalyzer::new()),
+            Arc::new(MultiNotifier::new()),
+        );
+        pipeline.spawn_scheduler();
+
+        let router = server::build_router(server::AppState {
+            storage,
+            bridge,
+            pipeline,
+            autostart,
+        });
+
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let mut server_shutdown_rx = shutdown_rx.clone();
+        let server_exit_tx = shutdown_tx.clone();
+
+        let ctrl_c_tx = shutdown_tx.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                info!("Shutdown signal received");
+                let _ = ctrl_c_tx.send(true);
+            }
+        });
+
+        let server_handle = tokio::spawn(async move {
+            let res = axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    while !*server_shutdown_rx.borrow() {
+                        if server_shutdown_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .await;
+            if let Err(ref err) = res {
+                error!("HTTP server exited with error: {err:#}");
+            }
+            let _ = server_exit_tx.send(true);
+            res
+        });
+
+        Ok::<_, anyhow::Error>((status_rx, server_handle))
+    })?;
+
     info!("Rust-WhatsApp-Digest listening on http://{addr}");
     info!("Data directory: {}", data_dir.display());
 
@@ -79,13 +141,15 @@ async fn main() -> Result<()> {
         let _ = open::that(&url);
     }
 
-    let router = server::build_router(server::AppState {
-        storage,
-        bridge,
-        pipeline,
+    if !cli.server && !cli.no_tray {
+        tray::run_tray_loop(url, status_rx, shutdown_rx, shutdown_tx);
+    }
+
+    rt.block_on(async {
+        if let Err(err) = server_handle.await {
+            error!("Server task join error: {err}");
+        }
     });
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router).await?;
     Ok(())
 }
