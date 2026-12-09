@@ -1,0 +1,472 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use anyhow::{Context, Result, anyhow};
+use chrono::{DateTime, NaiveDate, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
+use uuid::Uuid;
+
+use crate::models::{
+    AppSettings, DigestLogEntry, KnownGroup, LlmProviderKind, NewWatchRule, StoredMessage,
+    WatchRule,
+};
+
+#[derive(Clone)]
+pub struct Storage {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Storage {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        if let Some(parent) = path.as_ref().parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).context("failed to create database directory")?;
+        }
+        let conn = Connection::open(path).context("failed to open SQLite database")?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().context("failed to open in-memory SQLite")?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS watch_rules (
+                id TEXT PRIMARY KEY,
+                group_name TEXT NOT NULL,
+                recipient_email TEXT NOT NULL,
+                tracking_description TEXT NOT NULL,
+                digest_hour INTEGER NOT NULL DEFAULT 21,
+                digest_minute INTEGER NOT NULL DEFAULT 30,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS known_groups (
+                jid TEXT PRIMARY KEY,
+                name TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                group_jid TEXT NOT NULL,
+                group_name TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                text TEXT NOT NULL,
+                is_poll INTEGER NOT NULL DEFAULT 0,
+                poll_options_json TEXT NOT NULL DEFAULT '[]',
+                timestamp TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_group_time
+                ON messages(group_name, timestamp);
+
+            CREATE TABLE IF NOT EXISTS digest_logs (
+                id TEXT PRIMARY KEY,
+                rule_id TEXT NOT NULL,
+                group_name TEXT NOT NULL,
+                recipient_email TEXT NOT NULL,
+                sent_at TEXT NOT NULL,
+                run_date TEXT NOT NULL,
+                should_notify INTEGER NOT NULL,
+                email_sent INTEGER NOT NULL,
+                used_llm INTEGER NOT NULL,
+                estimated_tokens INTEGER NOT NULL,
+                summary TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                smtp_host TEXT NOT NULL,
+                smtp_port INTEGER NOT NULL,
+                smtp_username TEXT NOT NULL,
+                smtp_password TEXT NOT NULL,
+                smtp_from TEXT NOT NULL,
+                llm_provider TEXT NOT NULL,
+                llm_api_key TEXT NOT NULL,
+                llm_model TEXT NOT NULL,
+                llm_base_url TEXT NOT NULL
+            );
+            "#,
+        )
+        .context("failed to initialize database schema")?;
+
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| anyhow!("SQLite connection mutex poisoned"))
+    }
+
+    pub fn add_rule(&self, input: NewWatchRule) -> Result<WatchRule> {
+        let rule = WatchRule {
+            id: Uuid::new_v4().to_string(),
+            group_name: input.group_name.trim().to_string(),
+            recipient_email: input.recipient_email.trim().to_string(),
+            tracking_description: input.tracking_description.trim().to_string(),
+            digest_hour: input.digest_hour.min(23),
+            digest_minute: input.digest_minute.min(59),
+            enabled: true,
+            created_at: Utc::now(),
+        };
+
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO watch_rules
+             (id, group_name, recipient_email, tracking_description, digest_hour, digest_minute, enabled, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                rule.id,
+                rule.group_name,
+                rule.recipient_email,
+                rule.tracking_description,
+                i64::from(rule.digest_hour),
+                i64::from(rule.digest_minute),
+                i64::from(rule.enabled),
+                rule.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(rule)
+    }
+
+    pub fn list_rules(&self) -> Result<Vec<WatchRule>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, group_name, recipient_email, tracking_description, digest_hour, digest_minute, enabled, created_at
+             FROM watch_rules ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let created_raw: String = row.get(7)?;
+            let created_at = DateTime::parse_from_rfc3339(&created_raw)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            Ok(WatchRule {
+                id: row.get(0)?,
+                group_name: row.get(1)?,
+                recipient_email: row.get(2)?,
+                tracking_description: row.get(3)?,
+                digest_hour: row.get::<_, i64>(4)? as u8,
+                digest_minute: row.get::<_, i64>(5)? as u8,
+                enabled: row.get::<_, i64>(6)? != 0,
+                created_at,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub fn get_rule(&self, id: &str) -> Result<Option<WatchRule>> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT id, group_name, recipient_email, tracking_description, digest_hour, digest_minute, enabled, created_at
+             FROM watch_rules WHERE id = ?1",
+            params![id],
+            |row| {
+                let created_raw: String = row.get(7)?;
+                let created_at = DateTime::parse_from_rfc3339(&created_raw)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                Ok(WatchRule {
+                    id: row.get(0)?,
+                    group_name: row.get(1)?,
+                    recipient_email: row.get(2)?,
+                    tracking_description: row.get(3)?,
+                    digest_hour: row.get::<_, i64>(4)? as u8,
+                    digest_minute: row.get::<_, i64>(5)? as u8,
+                    enabled: row.get::<_, i64>(6)? != 0,
+                    created_at,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn delete_rule(&self, id: &str) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let affected = conn.execute("DELETE FROM watch_rules WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+
+    pub fn upsert_known_group(&self, jid: &str, name: &str) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO known_groups (jid, name) VALUES (?1, ?2)
+             ON CONFLICT(jid) DO UPDATE SET name = excluded.name",
+            params![jid, name],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_known_groups(&self) -> Result<Vec<KnownGroup>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare("SELECT jid, name FROM known_groups ORDER BY name ASC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(KnownGroup {
+                jid: row.get(0)?,
+                name: row.get(1)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub fn resolve_group_name(&self, jid: &str) -> Result<Option<String>> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT name FROM known_groups WHERE jid = ?1",
+            params![jid],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn store_message(&self, msg: &StoredMessage) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let options_json = serde_json::to_string(&msg.poll_options)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO messages
+             (id, group_jid, group_name, sender, text, is_poll, poll_options_json, timestamp)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                msg.id,
+                msg.group_jid,
+                msg.group_name,
+                msg.sender,
+                msg.text,
+                i64::from(msg.is_poll),
+                options_json,
+                msg.timestamp.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Returns messages matching `group_name` (case-insensitive) since `since`.
+    pub fn messages_for_group_since(
+        &self,
+        group_name: &str,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<StoredMessage>> {
+        let conn = self.lock_conn()?;
+        let target = group_name.trim().to_lowercase();
+        let mut stmt = conn.prepare(
+            "SELECT id, group_jid, group_name, sender, text, is_poll, poll_options_json, timestamp
+             FROM messages
+             WHERE LOWER(group_name) = ?1 AND timestamp >= ?2
+             ORDER BY timestamp ASC",
+        )?;
+        let rows = stmt.query_map(params![target, since.to_rfc3339()], |row| {
+            let options_raw: String = row.get(6)?;
+            let poll_options: Vec<String> = serde_json::from_str(&options_raw).unwrap_or_default();
+            let ts_raw: String = row.get(7)?;
+            let timestamp = DateTime::parse_from_rfc3339(&ts_raw)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            Ok(StoredMessage {
+                id: row.get(0)?,
+                group_jid: row.get(1)?,
+                group_name: row.get(2)?,
+                sender: row.get(3)?,
+                text: row.get(4)?,
+                is_poll: row.get::<_, i64>(5)? != 0,
+                poll_options,
+                timestamp,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Checks whether a group name matches any enabled watch rule (case-insensitive).
+    pub fn is_group_watched(&self, group_name: &str) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let target = group_name.trim().to_lowercase();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM watch_rules WHERE enabled = 1 AND LOWER(group_name) = ?1",
+            params![target],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn record_digest_log(&self, entry: &DigestLogEntry, run_date: NaiveDate) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO digest_logs
+             (id, rule_id, group_name, recipient_email, sent_at, run_date, should_notify, email_sent, used_llm, estimated_tokens, summary)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                entry.id,
+                entry.rule_id,
+                entry.group_name,
+                entry.recipient_email,
+                entry.sent_at.to_rfc3339(),
+                run_date.format("%Y-%m-%d").to_string(),
+                i64::from(entry.should_notify),
+                i64::from(entry.email_sent),
+                i64::from(entry.used_llm),
+                entry.estimated_tokens as i64,
+                entry.summary,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn has_run_for_date(&self, rule_id: &str, run_date: NaiveDate) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM digest_logs WHERE rule_id = ?1 AND run_date = ?2",
+            params![rule_id, run_date.format("%Y-%m-%d").to_string()],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn list_digest_logs(&self, limit: usize) -> Result<Vec<DigestLogEntry>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, rule_id, group_name, recipient_email, sent_at, should_notify, email_sent, used_llm, estimated_tokens, summary
+             FROM digest_logs ORDER BY sent_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            let sent_raw: String = row.get(4)?;
+            let sent_at = DateTime::parse_from_rfc3339(&sent_raw)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            Ok(DigestLogEntry {
+                id: row.get(0)?,
+                rule_id: row.get(1)?,
+                group_name: row.get(2)?,
+                recipient_email: row.get(3)?,
+                sent_at,
+                should_notify: row.get::<_, i64>(5)? != 0,
+                email_sent: row.get::<_, i64>(6)? != 0,
+                used_llm: row.get::<_, i64>(7)? != 0,
+                estimated_tokens: row.get::<_, i64>(8)? as usize,
+                summary: row.get(9)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub fn get_settings(&self) -> Result<AppSettings> {
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT smtp_host, smtp_port, smtp_username, smtp_password, smtp_from,
+                        llm_provider, llm_api_key, llm_model, llm_base_url
+                 FROM app_settings WHERE id = 1",
+                [],
+                |row| {
+                    let provider_raw: String = row.get(5)?;
+                    let llm_provider = match provider_raw.as_str() {
+                        "open_ai_compatible" => LlmProviderKind::OpenAiCompatible,
+                        "polls_only" => LlmProviderKind::PollsOnly,
+                        _ => LlmProviderKind::GeminiFlash,
+                    };
+                    Ok(AppSettings {
+                        smtp_host: row.get(0)?,
+                        smtp_port: row.get::<_, i64>(1)? as u16,
+                        smtp_username: row.get(2)?,
+                        smtp_password: row.get(3)?,
+                        smtp_from: row.get(4)?,
+                        llm_provider,
+                        llm_api_key: row.get(6)?,
+                        llm_model: row.get(7)?,
+                        llm_base_url: row.get(8)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row.unwrap_or_default())
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let provider = match settings.llm_provider {
+            LlmProviderKind::GeminiFlash => "gemini_flash",
+            LlmProviderKind::OpenAiCompatible => "open_ai_compatible",
+            LlmProviderKind::PollsOnly => "polls_only",
+        };
+        conn.execute(
+            "INSERT INTO app_settings
+             (id, smtp_host, smtp_port, smtp_username, smtp_password, smtp_from, llm_provider, llm_api_key, llm_model, llm_base_url)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+               smtp_host = excluded.smtp_host,
+               smtp_port = excluded.smtp_port,
+               smtp_username = excluded.smtp_username,
+               smtp_password = excluded.smtp_password,
+               smtp_from = excluded.smtp_from,
+               llm_provider = excluded.llm_provider,
+               llm_api_key = excluded.llm_api_key,
+               llm_model = excluded.llm_model,
+               llm_base_url = excluded.llm_base_url",
+            params![
+                settings.smtp_host,
+                i64::from(settings.smtp_port),
+                settings.smtp_username,
+                settings.smtp_password,
+                settings.smtp_from,
+                provider,
+                settings.llm_api_key,
+                settings.llm_model,
+                settings.llm_base_url,
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crud_rules_and_messages() -> Result<()> {
+        let store = Storage::open_in_memory()?;
+        let rule = store.add_rule(NewWatchRule {
+            group_name: "Amigos de Muros".into(),
+            recipient_email: "aroukig@gmail.com".into(),
+            tracking_description: "Avisar si hay cena o encuesta".into(),
+            digest_hour: 21,
+            digest_minute: 30,
+        })?;
+
+        assert!(store.is_group_watched("amigos de muros")?);
+        assert!(!store.is_group_watched("Otro grupo")?);
+
+        store.store_message(&StoredMessage {
+            id: "m1".into(),
+            group_jid: "123@g.us".into(),
+            group_name: "Amigos de Muros".into(),
+            sender: "Carlos".into(),
+            text: "¿Cenamos el viernes?".into(),
+            is_poll: true,
+            poll_options: vec!["Sí".into(), "No".into()],
+            timestamp: Utc::now(),
+        })?;
+
+        let msgs = store
+            .messages_for_group_since("Amigos de Muros", Utc::now() - chrono::Duration::hours(1))?;
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].is_poll);
+
+        assert!(store.delete_rule(&rule.id)?);
+        assert!(!store.is_group_watched("Amigos de Muros")?);
+        Ok(())
+    }
+}

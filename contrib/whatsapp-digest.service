@@ -1,0 +1,14 @@
+[Unit]
+Description=Rust-WhatsApp-Digest Background Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/whatsapp-digest --no-browser
+Restart=on-failure
+RestartSec=10
+Environment=RUST_LOG=info,whatsapp_rust=warn
+
+[Install]
+WantedBy=default.target

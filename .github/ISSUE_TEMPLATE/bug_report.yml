@@ -1,0 +1,17 @@
+name: Bug Report (Factory Intake)
+description: Report a bug into the AI Software Factory pipeline
+labels: ["stage:intake", "bug"]
+body:
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal steps to reliably reproduce the failure.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+    validations:
+      required: true

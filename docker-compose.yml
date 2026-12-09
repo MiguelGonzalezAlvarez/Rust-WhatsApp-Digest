@@ -1,0 +1,11 @@
+services:
+  whatsapp-digest:
+    build: .
+    container_name: rust-whatsapp-digest
+    restart: unless-stopped
+    ports:
+      - "3742:3742"
+    volumes:
+      - ./data:/data
+    environment:
+      - RUST_LOG=info

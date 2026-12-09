@@ -1,0 +1,32 @@
+name: Feature Request (Factory Intake)
+description: Submit a new feature or capability into the AI Software Factory pipeline
+labels: ["stage:intake", "feature"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: User Goal & Scenario
+      description: What problem does this solve and how will the user experience it?
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      description: Concrete, verifiable outcomes required to move this item to Done.
+      placeholder: |
+        - [ ] Criterion 1
+        - [ ] Criterion 2
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - Core Engine (crates/core)
+        - Desktop / Server App (crates/app)
+        - Mobile / Future Platform
+        - AI Software Factory / CI
+    validations:
+      required: true
