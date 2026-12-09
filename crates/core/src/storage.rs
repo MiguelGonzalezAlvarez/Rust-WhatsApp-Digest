@@ -78,7 +78,8 @@ impl Storage {
                 email_sent INTEGER NOT NULL,
                 used_llm INTEGER NOT NULL,
                 estimated_tokens INTEGER NOT NULL,
-                summary TEXT NOT NULL
+                summary TEXT NOT NULL,
+                is_scheduled INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS app_settings (
@@ -97,9 +98,28 @@ impl Storage {
         )
         .context("failed to initialize database schema")?;
 
+        Self::migrate_digest_logs_is_scheduled(&conn)?;
+
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    fn migrate_digest_logs_is_scheduled(conn: &Connection) -> Result<()> {
+        let mut stmt = conn.prepare("PRAGMA table_info(digest_logs)")?;
+        let has_col = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|name| name == "is_scheduled");
+
+        if !has_col {
+            conn.execute(
+                "ALTER TABLE digest_logs ADD COLUMN is_scheduled INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .context("failed to migrate digest_logs.is_scheduled column")?;
+        }
+        Ok(())
     }
 
     fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>> {
@@ -305,8 +325,8 @@ impl Storage {
         let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO digest_logs
-             (id, rule_id, group_name, recipient_email, sent_at, run_date, should_notify, email_sent, used_llm, estimated_tokens, summary)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             (id, rule_id, group_name, recipient_email, sent_at, run_date, should_notify, email_sent, used_llm, estimated_tokens, summary, is_scheduled)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 entry.id,
                 entry.rule_id,
@@ -319,6 +339,7 @@ impl Storage {
                 i64::from(entry.used_llm),
                 entry.estimated_tokens as i64,
                 entry.summary,
+                i64::from(entry.is_scheduled),
             ],
         )?;
         Ok(())
@@ -327,7 +348,7 @@ impl Storage {
     pub fn has_run_for_date(&self, rule_id: &str, run_date: NaiveDate) -> Result<bool> {
         let conn = self.lock_conn()?;
         let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM digest_logs WHERE rule_id = ?1 AND run_date = ?2",
+            "SELECT COUNT(*) FROM digest_logs WHERE rule_id = ?1 AND run_date = ?2 AND is_scheduled = 1",
             params![rule_id, run_date.format("%Y-%m-%d").to_string()],
             |row| row.get(0),
         )?;
@@ -337,7 +358,7 @@ impl Storage {
     pub fn list_digest_logs(&self, limit: usize) -> Result<Vec<DigestLogEntry>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
-            "SELECT id, rule_id, group_name, recipient_email, sent_at, should_notify, email_sent, used_llm, estimated_tokens, summary
+            "SELECT id, rule_id, group_name, recipient_email, sent_at, should_notify, email_sent, used_llm, estimated_tokens, summary, is_scheduled
              FROM digest_logs ORDER BY sent_at DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], |row| {
@@ -356,6 +377,7 @@ impl Storage {
                 used_llm: row.get::<_, i64>(7)? != 0,
                 estimated_tokens: row.get::<_, i64>(8)? as usize,
                 summary: row.get(9)?,
+                is_scheduled: row.get::<_, i64>(10)? != 0,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -467,6 +489,87 @@ mod tests {
 
         assert!(store.delete_rule(&rule.id)?);
         assert!(!store.is_group_watched("Amigos de Muros")?);
+        Ok(())
+    }
+
+    #[test]
+    fn manual_run_does_not_block_scheduled_run_and_migrates_legacy_db() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("legacy.db");
+
+        // Create a legacy digest_logs table without the is_scheduled column
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(
+                "CREATE TABLE digest_logs (
+                    id TEXT PRIMARY KEY,
+                    rule_id TEXT NOT NULL,
+                    group_name TEXT NOT NULL,
+                    recipient_email TEXT NOT NULL,
+                    sent_at TEXT NOT NULL,
+                    run_date TEXT NOT NULL,
+                    should_notify INTEGER NOT NULL,
+                    email_sent INTEGER NOT NULL,
+                    used_llm INTEGER NOT NULL,
+                    estimated_tokens INTEGER NOT NULL,
+                    summary TEXT NOT NULL
+                );
+                INSERT INTO digest_logs VALUES (
+                    'legacy-1', 'rule-1', 'Muros', 'a@b.com',
+                    '2026-12-09T10:00:00Z', '2026-12-09', 1, 1, 0, 0, 'legacy run'
+                );",
+            )?;
+        }
+
+        // Opening via Storage should safely migrate the table
+        let store = Storage::open(&db_path)?;
+        let today = NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+
+        // Legacy row defaulted to is_scheduled = 0, so scheduled run is not blocked
+        assert!(!store.has_run_for_date("rule-1", today)?);
+
+        // Recording a manual run also does not block scheduled run
+        store.record_digest_log(
+            &DigestLogEntry {
+                id: "manual-1".into(),
+                rule_id: "rule-1".into(),
+                group_name: "Muros".into(),
+                recipient_email: "a@b.com".into(),
+                sent_at: Utc::now(),
+                should_notify: true,
+                email_sent: true,
+                used_llm: false,
+                estimated_tokens: 0,
+                summary: "manual".into(),
+                is_scheduled: false,
+            },
+            today,
+        )?;
+        assert!(!store.has_run_for_date("rule-1", today)?);
+
+        // Recording a scheduled run marks the date as done
+        store.record_digest_log(
+            &DigestLogEntry {
+                id: "sched-1".into(),
+                rule_id: "rule-1".into(),
+                group_name: "Muros".into(),
+                recipient_email: "a@b.com".into(),
+                sent_at: Utc::now(),
+                should_notify: true,
+                email_sent: true,
+                used_llm: false,
+                estimated_tokens: 0,
+                summary: "scheduled".into(),
+                is_scheduled: true,
+            },
+            today,
+        )?;
+        assert!(store.has_run_for_date("rule-1", today)?);
+
+        let logs = store.list_digest_logs(10)?;
+        assert_eq!(logs.len(), 3);
+        assert!(logs.iter().any(|l| l.id == "sched-1" && l.is_scheduled));
+        assert!(logs.iter().any(|l| l.id == "manual-1" && !l.is_scheduled));
         Ok(())
     }
 }

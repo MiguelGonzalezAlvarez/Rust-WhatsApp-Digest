@@ -3,71 +3,176 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Rust-WhatsApp-Digest</title>
+  <title>Rust-WhatsApp-Digest — Panel de control</title>
   <style>
     :root {
-      --bg: #0b1120;
-      --surface: #111827;
-      --border: #1f2937;
+      --bg: #070d19;
+      --surface: #0f172a;
+      --surface-2: #111c33;
+      --border: #1e293b;
+      --border-strong: #334155;
       --text: #f8fafc;
       --muted: #94a3b8;
       --accent: #10b981;
       --accent-hover: #059669;
-      --danger: #ef4444;
+      --accent-soft: rgba(16, 185, 129, 0.12);
+      --info: #38bdf8;
+      --info-soft: rgba(56, 189, 248, 0.12);
+      --warn: #fbbf24;
+      --danger: #f87171;
+      --danger-border: #7f1d1d;
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      background: var(--bg);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top right, #0f1f3d 0%, var(--bg) 52%);
       color: var(--text);
       line-height: 1.5;
+      min-height: 100vh;
     }
-    .container { max-width: 980px; margin: 0 auto; padding: 28px 20px 60px; }
-    header { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 24px; flex-wrap: wrap; }
-    h1 { margin: 0; font-size: 1.5rem; letter-spacing: -0.02em; }
-    .subtitle { color: var(--muted); font-size: 0.92rem; margin: 4px 0 0; }
+    .container { max-width: 1060px; margin: 0 auto; padding: 28px 20px 64px; }
+    header {
+      display: flex; justify-content: space-between; align-items: flex-start;
+      gap: 16px; margin-bottom: 20px; flex-wrap: wrap;
+    }
+    h1 { margin: 0; font-size: 1.6rem; letter-spacing: -0.02em; }
+    .subtitle { color: var(--muted); font-size: 0.93rem; margin: 6px 0 0; max-width: 680px; }
     .badge {
-      padding: 6px 12px; border-radius: 999px; font-size: 0.82rem; font-weight: 600;
+      padding: 7px 14px; border-radius: 999px; font-size: 0.82rem; font-weight: 600;
       border: 1px solid var(--border); background: var(--surface);
+      display: inline-flex; align-items: center; gap: 7px; white-space: nowrap;
+    }
+    .badge::before {
+      content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor;
     }
     .badge.ok { color: #34d399; border-color: #065f46; background: #022c22; }
-    .badge.warn { color: #fbbf24; border-color: #78350f; background: #451a03; }
-    .grid { display: grid; grid-template-columns: 1.2fr 0.8fr; gap: 20px; }
-    @media (max-width: 820px) { .grid { grid-template-columns: 1fr; } }
+    .badge.warn { color: var(--warn); border-color: #78350f; background: #451a03; }
+    .badge.err { color: var(--danger); border-color: var(--danger-border); background: #2c0b0e; }
+
+    .stepper {
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 22px;
+    }
+    @media (max-width: 820px) { .stepper { grid-template-columns: repeat(2, 1fr); } }
+    .step-pill {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px 12px; display: flex; align-items: center; gap: 10px; font-size: 0.84rem;
+    }
+    .step-num {
+      width: 24px; height: 24px; border-radius: 50%; flex-shrink: 0;
+      background: var(--accent-soft); color: #34d399; border: 1px solid #065f46;
+      display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: 0.78rem;
+    }
+    .step-pill strong { display: block; font-size: 0.84rem; color: var(--text); }
+    .step-pill span { color: var(--muted); font-size: 0.76rem; }
+
+    .grid { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 20px; align-items: start; }
+    @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
+
     .card {
       background: var(--surface); border: 1px solid var(--border);
       border-radius: 14px; padding: 20px; margin-bottom: 20px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
     }
-    .card h2 { margin: 0 0 14px; font-size: 1.08rem; }
-    label { display: block; font-size: 0.84rem; color: var(--muted); margin: 12px 0 4px; }
+    .card-header {
+      display: flex; justify-content: space-between; align-items: center;
+      gap: 10px; margin-bottom: 12px; flex-wrap: wrap;
+    }
+    .card h2 { margin: 0; font-size: 1.08rem; display: flex; align-items: center; gap: 8px; }
+    .step-tag {
+      font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em;
+      padding: 2px 8px; border-radius: 999px; background: var(--accent-soft);
+      color: #34d399; border: 1px solid #065f46; font-weight: 700;
+    }
+    .hint { color: var(--muted); font-size: 0.83rem; margin: 0 0 12px; }
+
+    .quick-fills { display: flex; flex-wrap: wrap; gap: 7px; margin: 6px 0 12px; }
+    .chip {
+      margin: 0; padding: 5px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 600;
+      background: var(--surface-2); color: #cbd5e1; border: 1px solid var(--border-strong);
+      cursor: pointer; transition: border-color 0.15s, color 0.15s, background 0.15s;
+    }
+    .chip:hover { border-color: var(--accent); color: #34d399; background: var(--accent-soft); }
+
+    label { display: block; font-size: 0.83rem; color: var(--muted); margin: 11px 0 4px; font-weight: 500; }
     input, textarea, select {
-      width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid #334155;
-      background: #0f172a; color: var(--text); font: inherit; font-size: 0.92rem;
+      width: 100%; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--border-strong);
+      background: #080f1e; color: var(--text); font: inherit; font-size: 0.9rem;
     }
-    textarea { min-height: 76px; resize: vertical; }
+    input:focus, textarea:focus, select:focus {
+      outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.18);
+    }
+    textarea { min-height: 74px; resize: vertical; }
     .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    @media (max-width: 520px) { .row { grid-template-columns: 1fr; } }
+
     button {
-      margin-top: 14px; padding: 10px 16px; border-radius: 8px; border: none;
-      background: var(--accent); color: #022c22; font-weight: 700; cursor: pointer; font-size: 0.9rem;
+      margin-top: 14px; padding: 9px 15px; border-radius: 8px; border: none;
+      background: var(--accent); color: #022c22; font-weight: 700; cursor: pointer;
+      font-size: 0.86rem; transition: background 0.15s, opacity 0.15s;
     }
     button:hover { background: var(--accent-hover); color: #fff; }
-    button.secondary { background: #1e293b; color: var(--text); border: 1px solid #334155; }
-    button.danger { background: transparent; color: var(--danger); border: 1px solid #7f1d1d; padding: 6px 10px; margin-top: 0; font-size: 0.8rem; }
+    button:disabled { opacity: 0.55; cursor: wait; }
+    button.secondary {
+      background: var(--surface-2); color: var(--text); border: 1px solid var(--border-strong);
+    }
+    button.secondary:hover { background: #1e293b; color: #fff; }
+    button.info {
+      background: var(--info-soft); color: #7dd3fc; border: 1px solid #0369a1;
+    }
+    button.info:hover { background: #0284c7; color: #fff; }
+    button.danger {
+      background: transparent; color: var(--danger); border: 1px solid var(--danger-border);
+      padding: 5px 10px; margin-top: 0; font-size: 0.78rem;
+    }
+    button.danger:hover { background: #7f1d1d; color: #fff; }
+
+    .tip-box {
+      background: var(--info-soft); border: 1px solid #0c4a6e; border-radius: 10px;
+      padding: 10px 12px; font-size: 0.81rem; color: #bae6fd; margin: 10px 0 4px;
+    }
+    .tip-box strong { color: #e0f2fe; }
+    .tip-box code {
+      background: rgba(15, 23, 42, 0.7); padding: 1px 5px; border-radius: 4px; font-size: 0.79rem;
+    }
+
+    .test-email-box {
+      margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border);
+    }
+    .inline-row { display: flex; gap: 8px; align-items: center; margin-top: 6px; flex-wrap: wrap; }
+    .inline-row input { flex: 1; min-width: 170px; }
+    .inline-row button { margin-top: 0; white-space: nowrap; }
+
     .qr-box {
       display: flex; flex-direction: column; align-items: center; justify-content: center;
-      min-height: 260px; background: #0f172a; border-radius: 12px; padding: 16px; text-align: center;
+      min-height: 250px; background: #080f1e; border: 1px dashed var(--border-strong);
+      border-radius: 12px; padding: 16px; text-align: center;
     }
-    .qr-box svg { border-radius: 10px; max-width: 240px; height: auto; }
+    .qr-box svg { border-radius: 10px; max-width: 230px; height: auto; background: #fff; padding: 6px; }
+
     .rule-item, .log-item {
-      border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px;
-      margin-bottom: 10px; background: #0f172a;
+      border: 1px solid var(--border); border-radius: 10px; padding: 13px 14px;
+      margin-bottom: 10px; background: #080f1e;
     }
     .rule-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
     .meta { color: var(--muted); font-size: 0.82rem; margin-top: 4px; }
-    .actions { display: flex; gap: 8px; margin-top: 10px; }
-    .actions button { margin-top: 0; padding: 6px 10px; font-size: 0.8rem; }
-    .toast { font-size: 0.85rem; color: #34d399; margin-top: 10px; min-height: 1.2em; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    .actions button { margin-top: 0; padding: 7px 11px; font-size: 0.8rem; }
+
+    .toast { font-size: 0.84rem; margin-top: 10px; min-height: 1.2em; color: #34d399; }
+    .toast.err { color: var(--danger); }
+
+    .result-box {
+      margin-top: 12px; padding: 12px 14px; border-radius: 10px;
+      background: #0a1628; border: 1px solid #065f46; font-size: 0.84rem; display: none;
+    }
+    .result-box.visible { display: block; }
+    .result-box.err { border-color: var(--danger-border); background: #220b0e; color: #fecaca; }
+    .result-title { font-weight: 700; margin-bottom: 6px; color: #34d399; }
+    .result-box.err .result-title { color: var(--danger); }
+    .result-list { margin: 6px 0 0; padding-left: 18px; color: #cbd5e1; }
+    .secret-status { font-size: 0.76rem; color: #34d399; margin-left: 6px; font-weight: 600; }
+    .hidden { display: none; }
   </style>
 </head>
 <body>
@@ -75,15 +180,32 @@
     <header>
       <div>
         <h1>Rust-WhatsApp-Digest</h1>
-        <p class="subtitle">Escucha tus grupos en segundo plano con 0 tokens en días tranquilos y recibe correo solo si importa.</p>
+        <p class="subtitle">Vigila tus grupos de WhatsApp en local con <strong>0 tokens en días tranquilos</strong>, detecta encuestas nativas al instante y recibe correo solo cuando importa.</p>
       </div>
       <div id="conn-badge" class="badge warn">Conectando con WhatsApp...</div>
     </header>
 
+    <div class="stepper" aria-label="Flujo de configuración en 4 pasos">
+      <div class="step-pill"><span class="step-num">1</span><div><strong>Añade un grupo</strong><span>Elige qué quieres detectar</span></div></div>
+      <div class="step-pill"><span class="step-num">2</span><div><strong>Vincula WhatsApp</strong><span>Escanea el QR en vivo</span></div></div>
+      <div class="step-pill"><span class="step-num">3</span><div><strong>Correo e IA</strong><span>SMTP + prueba de envío</span></div></div>
+      <div class="step-pill"><span class="step-num">4</span><div><strong>Simula y verifica</strong><span>Prueba una encuesta real</span></div></div>
+    </div>
+
     <div class="grid">
       <div>
         <div class="card">
-          <h2>1. Nuevo grupo a vigilar</h2>
+          <div class="card-header">
+            <h2><span class="step-tag">Paso 1</span> Añadir grupo a vigilar</h2>
+          </div>
+          <p class="hint">Usa un acceso rápido o escribe el nombre exacto de cualquier grupo de WhatsApp.</p>
+          <div id="quick-fill-bar" class="quick-fills">
+            <button type="button" class="chip" data-group="Amigos de Muros" data-desc="Avísame si hablan de alguna cena, quedada o encuesta para votar asistencia.">+ Amigos de Muros</button>
+            <button type="button" class="chip" data-group="Iturraldes House Festival" data-desc="Avísame de fechas, encuestas de asistencia, entradas o logística del evento.">+ Iturraldes House Festival</button>
+            <button type="button" class="chip" data-group="Familia" data-desc="Avísame de comidas familiares, cumpleaños, viajes o cualquier encuesta.">+ Familia</button>
+            <button type="button" class="chip" data-group="Trabajo / Equipo" data-desc="Avísame de reuniones importantes, fechas límite o votaciones de equipo.">+ Trabajo / Equipo</button>
+          </div>
+
           <form id="rule-form">
             <label for="group-name">Nombre exacto del grupo de WhatsApp</label>
             <input id="group-name" list="known-groups" placeholder="Ej: Amigos de Muros" required />
@@ -104,27 +226,42 @@
             <textarea id="tracking-desc" placeholder="Avísame solo si hablan de alguna cena, quedada o encuesta en la que tenga que votar si voy." required></textarea>
 
             <button type="submit">Guardar grupo</button>
-            <div id="rule-toast" class="toast"></div>
+            <div id="rule-toast" class="toast" role="status" aria-live="polite"></div>
           </form>
         </div>
 
         <div class="card">
-          <h2>Grupos vigilados</h2>
-          <div id="rules-list"><p class="meta">Cargando...</p></div>
+          <div class="card-header">
+            <h2><span class="step-tag">Paso 4</span> Grupos vigilados y pruebas rápidas</h2>
+          </div>
+          <p class="hint">Prueba el flujo completo al instante simulando una encuesta nativa (0 tokens) o lanza un repaso real de las últimas 24 horas.</p>
+          <div id="rules-list"><p class="meta">Cargando grupos...</p></div>
+          <div id="run-result" class="result-box" role="status" aria-live="polite"></div>
         </div>
       </div>
 
       <div>
         <div class="card">
-          <h2>2. Vincular WhatsApp (QR)</h2>
+          <div class="card-header">
+            <h2><span class="step-tag">Paso 2</span> Vincular WhatsApp</h2>
+            <span id="qr-status-badge" class="badge warn">Esperando...</span>
+          </div>
           <div id="qr-container" class="qr-box">
             <p class="meta">Generando código QR...</p>
           </div>
-          <p class="meta" style="margin-top:10px;">Abre WhatsApp en tu móvil → <b>Dispositivos vinculados</b> → <b>Vincular un dispositivo</b>.</p>
+          <p class="meta" style="margin-top:10px;">En tu móvil: <strong>WhatsApp</strong> → <strong>Dispositivos vinculados</strong> → <strong>Vincular un dispositivo</strong>.</p>
         </div>
 
         <div class="card">
-          <h2>3. Correo (SMTP) e IA ligera</h2>
+          <div class="card-header">
+            <h2><span class="step-tag">Paso 3</span> Correo (SMTP) e IA ligera</h2>
+          </div>
+
+          <div class="tip-box">
+            <strong>Truco rápido para Gmail:</strong> Activa la verificación en 2 pasos en Google y crea una <strong>Contraseña de aplicación</strong> en <code>myaccount.google.com/apppasswords</code>.<br />
+            Pega esa clave de 16 letras aquí abajo (nunca tu contraseña habitual) y pulsa <em>Probar envío de email</em>.
+          </div>
+
           <form id="settings-form">
             <div class="row">
               <div>
@@ -138,39 +275,53 @@
             </div>
             <label for="smtp-user">Usuario SMTP (tu Gmail)</label>
             <input id="smtp-user" type="email" placeholder="tu@gmail.com" />
-            <label for="smtp-pass">Contraseña de aplicación SMTP</label>
-            <input id="smtp-pass" type="password" placeholder="Dejar vacío para mantener actual" />
+            <label for="smtp-pass">Contraseña de aplicación SMTP <span id="smtp-pass-status" class="secret-status"></span></label>
+            <input id="smtp-pass" type="password" placeholder="xxxx xxxx xxxx xxxx (vacío = mantener)" autocomplete="new-password" />
             <label for="smtp-from">Remitente (From)</label>
-            <input id="smtp-from" type="email" placeholder="tu@gmail.com" />
+            <input id="smtp-from" type="email" placeholder="tu@gmail.com (opcional, usa Usuario SMTP)" />
 
-            <label for="llm-provider">Motor de análisis</label>
+            <label for="llm-provider">Motor de análisis IA</label>
             <select id="llm-provider">
               <option value="gemini_flash">Gemini Flash (ultra barato / capa gratuita)</option>
-              <option value="open_ai_compatible">OpenAI / Ollama local (compatible)</option>
+              <option value="open_ai_compatible">Ollama local / OpenAI compatible</option>
               <option value="polls_only">Solo encuestas nativas (0 tokens siempre)</option>
             </select>
-            <div class="row">
+
+            <div id="llm-model-row" class="row">
               <div>
                 <label for="llm-model">Modelo</label>
                 <input id="llm-model" value="gemini-2.5-flash" />
               </div>
-              <div>
-                <label for="llm-key">API Key (si aplica)</label>
-                <input id="llm-key" type="password" placeholder="Dejar vacío para mantener" />
+              <div id="llm-key-wrap">
+                <label for="llm-key">API Key <span id="llm-key-status" class="secret-status"></span></label>
+                <input id="llm-key" type="password" placeholder="Dejar vacío para mantener" autocomplete="new-password" />
               </div>
             </div>
-            <label for="llm-base">URL Base (solo Ollama / OpenAI-compatible)</label>
-            <input id="llm-base" value="http://127.0.0.1:11434/v1" />
+            <div id="llm-base-wrap">
+              <label for="llm-base">URL Base (Ollama / OpenAI compatible)</label>
+              <input id="llm-base" value="http://127.0.0.1:11434/v1" />
+            </div>
 
             <button type="submit">Guardar ajustes</button>
-            <div id="settings-toast" class="toast"></div>
+            <div id="settings-toast" class="toast" role="status" aria-live="polite"></div>
           </form>
+
+          <div class="test-email-box">
+            <label for="test-email-recipient">Comprobar configuración SMTP</label>
+            <div class="inline-row">
+              <input id="test-email-recipient" type="email" placeholder="tu@gmail.com" />
+              <button type="button" id="test-email-btn" class="info">Probar envío de email</button>
+            </div>
+            <div id="test-email-toast" class="toast" role="status" aria-live="polite"></div>
+          </div>
         </div>
       </div>
     </div>
 
     <div class="card">
-      <h2>Historial de repasos</h2>
+      <div class="card-header">
+        <h2>Historial de repasos</h2>
+      </div>
       <div id="logs-list"><p class="meta">Todavía no se ha ejecutado ningún repaso.</p></div>
     </div>
   </div>
@@ -185,25 +336,77 @@
         .replace(/'/g, '&#39;');
     }
 
+    function setToast(elId, message, isError = false) {
+      const el = document.getElementById(elId);
+      el.textContent = message;
+      el.className = isError ? 'toast err' : 'toast';
+    }
+
+    function updateLlmVisibility() {
+      const provider = document.getElementById('llm-provider').value;
+      const modelRow = document.getElementById('llm-model-row');
+      const baseWrap = document.getElementById('llm-base-wrap');
+      if (provider === 'polls_only') {
+        modelRow.classList.add('hidden');
+        baseWrap.classList.add('hidden');
+      } else if (provider === 'gemini_flash') {
+        modelRow.classList.remove('hidden');
+        baseWrap.classList.add('hidden');
+      } else {
+        modelRow.classList.remove('hidden');
+        baseWrap.classList.remove('hidden');
+      }
+    }
+
+    function renderRunResult(data, errorMessage = null) {
+      const box = document.getElementById('run-result');
+      if (errorMessage) {
+        box.className = 'result-box visible err';
+        box.innerHTML = `<div class="result-title">Error en la ejecución</div><div>${escapeHtml(errorMessage)}</div>`;
+        return;
+      }
+      const items = (data.decision.action_items || [])
+        .map(item => `<li>${escapeHtml(item)}</li>`)
+        .join('');
+      const emailBadge = data.email_sent
+        ? '📧 Email real enviado'
+        : (data.decision.should_notify ? '👁️ Solo vista previa (sin enviar email)' : '✅ Sin novedades relevantes');
+      box.className = 'result-box visible';
+      box.innerHTML = `
+        <div class="result-title">${escapeHtml(data.rule.group_name)} — ${emailBadge}</div>
+        <div><strong>Resumen:</strong> ${escapeHtml(data.decision.summary)}</div>
+        <div class="meta">Avisar: ${data.decision.should_notify ? 'SÍ' : 'NO'} · Encuestas detectadas: ${Number(data.decision.polls_detected) || 0} · Tokens estimados: ${Number(data.decision.estimated_tokens) || 0}</div>
+        ${items ? `<ul class="result-list">${items}</ul>` : ''}
+      `;
+    }
+
     async function refreshStatus() {
       try {
         const res = await fetch('/api/status');
         const data = await res.json();
         const badge = document.getElementById('conn-badge');
+        const qrBadge = document.getElementById('qr-status-badge');
         const qrBox = document.getElementById('qr-container');
         const c = data.connection;
 
         if (c.state === 'connected') {
+          const text = `WhatsApp conectado (${Number(c.groups_count) || 0} grupos)`;
           badge.className = 'badge ok';
-          badge.textContent = `WhatsApp conectado (${c.groups_count} grupos)`;
-          qrBox.innerHTML = '<p style="color:#34d399;font-weight:700;">Dispositivo vinculado y escuchando en segundo plano.</p>';
+          badge.textContent = text;
+          qrBadge.className = 'badge ok';
+          qrBadge.textContent = 'Vinculado';
+          qrBox.innerHTML = '<p style="color:#34d399;font-weight:700;margin:0;">Dispositivo vinculado y escuchando en segundo plano.</p>';
         } else if (c.state === 'awaiting_qr') {
           badge.className = 'badge warn';
           badge.textContent = 'Esperando escaneo QR';
+          qrBadge.className = 'badge warn';
+          qrBadge.textContent = 'Escanea el QR';
           qrBox.innerHTML = c.qr_svg;
         } else if (c.state === 'error') {
-          badge.className = 'badge warn';
+          badge.className = 'badge err';
           badge.textContent = 'Error de conexión';
+          qrBadge.className = 'badge err';
+          qrBadge.textContent = 'Error';
           const p = document.createElement('p');
           p.style.color = '#f87171';
           p.textContent = c.message || 'Error de conexión';
@@ -211,6 +414,8 @@
         } else {
           badge.className = 'badge warn';
           badge.textContent = 'Conectando...';
+          qrBadge.className = 'badge warn';
+          qrBadge.textContent = 'Conectando';
         }
 
         const dl = document.getElementById('known-groups');
@@ -225,33 +430,49 @@
       const rules = await res.json();
       const box = document.getElementById('rules-list');
       if (!rules.length) {
-        box.innerHTML = '<p class="meta">Aún no has añadido ningún grupo.</p>';
+        box.innerHTML = '<p class="meta">Aún no has añadido ningún grupo. Empieza en el Paso 1.</p>';
         return;
       }
       box.innerHTML = rules.map(r => `
         <div class="rule-item">
           <div class="rule-head">
             <strong>${escapeHtml(r.group_name)}</strong>
-            <button class="danger" data-action="delete" data-id="${escapeHtml(r.id)}">Eliminar</button>
+            <button type="button" class="danger" data-action="delete" data-id="${escapeHtml(r.id)}">Eliminar</button>
           </div>
-          <div class="meta">Correo: ${escapeHtml(r.recipient_email)} · Hora diaria: ${String(r.digest_hour).padStart(2,'0')}:${String(r.digest_minute).padStart(2,'0')}</div>
+          <div class="meta">Correo: ${escapeHtml(r.recipient_email)} · Repaso diario: ${String(r.digest_hour).padStart(2,'0')}:${String(r.digest_minute).padStart(2,'0')}</div>
           <div class="meta">Criterio: ${escapeHtml(r.tracking_description)}</div>
           <div class="actions">
-            <button class="secondary" data-action="dry-run" data-id="${escapeHtml(r.id)}">Simular ahora (Dry Run)</button>
-            <button data-action="live-run" data-id="${escapeHtml(r.id)}">Ejecutar y enviar</button>
+            <button type="button" class="secondary" data-action="sim-preview" data-id="${escapeHtml(r.id)}">Simular encuesta (solo vista)</button>
+            <button type="button" class="info" data-action="sim-email" data-id="${escapeHtml(r.id)}">Simular encuesta y enviar email real</button>
+            <button type="button" data-action="live-run" data-id="${escapeHtml(r.id)}">Ejecutar repaso de últimas 24h</button>
           </div>
         </div>
       `).join('');
     }
 
+    document.getElementById('quick-fill-bar').addEventListener('click', (e) => {
+      const chip = e.target.closest('button[data-group]');
+      if (!chip) return;
+      document.getElementById('group-name').value = chip.dataset.group;
+      const desc = document.getElementById('tracking-desc');
+      if (!desc.value.trim()) {
+        desc.value = chip.dataset.desc || '';
+      }
+      document.getElementById('group-name').focus();
+    });
+
     document.getElementById('rules-list').addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-action]');
       if (!btn) return;
       const id = btn.dataset.id;
-      if (btn.dataset.action === 'delete') deleteRule(id);
-      if (btn.dataset.action === 'dry-run') runRule(id, true);
-      if (btn.dataset.action === 'live-run') runRule(id, false);
+      const action = btn.dataset.action;
+      if (action === 'delete') deleteRule(id);
+      if (action === 'sim-preview') simulateRule(id, false, btn);
+      if (action === 'sim-email') simulateRule(id, true, btn);
+      if (action === 'live-run') runRule(id, false, btn);
     });
+
+    document.getElementById('llm-provider').addEventListener('change', updateLlmVisibility);
 
     async function refreshLogs() {
       const res = await fetch('/api/logs');
@@ -280,43 +501,53 @@
       document.getElementById('llm-provider').value = s.llm_provider;
       document.getElementById('llm-model').value = s.llm_model;
       document.getElementById('llm-base').value = s.llm_base_url;
+      document.getElementById('smtp-pass-status').textContent = s.has_smtp_password ? '✓ Guardada' : '';
+      document.getElementById('llm-key-status').textContent = s.has_llm_api_key ? '✓ Guardada' : '';
+      if (s.smtp_username && !document.getElementById('test-email-recipient').value) {
+        document.getElementById('test-email-recipient').value = s.smtp_username;
+      }
+      updateLlmVisibility();
     }
 
     document.getElementById('rule-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       const [h, m] = document.getElementById('digest-time').value.split(':').map(Number);
+      const email = document.getElementById('recipient-email').value.trim();
       const res = await fetch('/api/rules', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          group_name: document.getElementById('group-name').value,
-          recipient_email: document.getElementById('recipient-email').value,
-          tracking_description: document.getElementById('tracking-desc').value,
+          group_name: document.getElementById('group-name').value.trim(),
+          recipient_email: email,
+          tracking_description: document.getElementById('tracking-desc').value.trim(),
           digest_hour: h,
           digest_minute: m
         })
       });
-      const toast = document.getElementById('rule-toast');
       if (res.ok) {
-        toast.textContent = 'Grupo guardado.';
+        setToast('rule-toast', 'Grupo guardado. Ya puedes probarlo abajo en el Paso 4.');
+        if (email && !document.getElementById('test-email-recipient').value) {
+          document.getElementById('test-email-recipient').value = email;
+        }
         e.target.reset();
         document.getElementById('digest-time').value = '21:30';
         refreshRules();
       } else {
-        const err = await res.json();
-        toast.textContent = err.error || 'Error guardando grupo';
+        const err = await res.json().catch(() => ({}));
+        setToast('rule-toast', err.error || 'Error guardando grupo', true);
       }
     });
 
     document.getElementById('settings-form').addEventListener('submit', async (e) => {
       e.preventDefault();
+      const smtpUser = document.getElementById('smtp-user').value.trim();
       const res = await fetch('/api/settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           smtp_host: document.getElementById('smtp-host').value,
           smtp_port: Number(document.getElementById('smtp-port').value),
-          smtp_username: document.getElementById('smtp-user').value,
+          smtp_username: smtpUser,
           smtp_password: document.getElementById('smtp-pass').value || null,
           smtp_from: document.getElementById('smtp-from').value,
           llm_provider: document.getElementById('llm-provider').value,
@@ -325,32 +556,93 @@
           llm_base_url: document.getElementById('llm-base').value
         })
       });
-      document.getElementById('settings-toast').textContent = res.ok ? 'Ajustes guardados.' : 'Error guardando ajustes.';
+      if (res.ok) {
+        const s = await res.json();
+        document.getElementById('smtp-pass-status').textContent = s.has_smtp_password ? '✓ Guardada' : '';
+        document.getElementById('llm-key-status').textContent = s.has_llm_api_key ? '✓ Guardada' : '';
+        if (smtpUser && !document.getElementById('test-email-recipient').value) {
+          document.getElementById('test-email-recipient').value = smtpUser;
+        }
+        setToast('settings-toast', 'Ajustes guardados correctamente.');
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setToast('settings-toast', err.error || 'Error guardando ajustes.', true);
+      }
       document.getElementById('smtp-pass').value = '';
       document.getElementById('llm-key').value = '';
     });
 
+    document.getElementById('test-email-btn').addEventListener('click', async () => {
+      const btn = document.getElementById('test-email-btn');
+      const recipient = (
+        document.getElementById('test-email-recipient').value ||
+        document.getElementById('smtp-user').value ||
+        ''
+      ).trim();
+      if (!recipient) {
+        setToast('test-email-toast', 'Escribe un correo destino para enviar la prueba.', true);
+        return;
+      }
+      btn.disabled = true;
+      setToast('test-email-toast', 'Enviando correo de prueba...');
+      try {
+        const res = await fetch('/api/settings/test-email', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ recipient })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+          setToast('test-email-toast', `✅ Correo de prueba enviado a ${recipient}. Revisa tu bandeja.`);
+        } else {
+          setToast('test-email-toast', data.error || 'No se pudo enviar el correo de prueba.', true);
+        }
+      } catch (e) {
+        setToast('test-email-toast', 'Error de red enviando correo de prueba.', true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
     async function deleteRule(id) {
-      await fetch(`/api/rules/${id}`, { method: 'DELETE' });
+      await fetch(`/api/rules/${encodeURIComponent(id)}`, { method: 'DELETE' });
       refreshRules();
     }
 
-    async function runRule(id, dryRun) {
-      const res = await fetch(`/api/rules/${id}/run?dry_run=${dryRun}`, { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) {
-        alert(data.error || 'Error ejecutando repaso');
-        return;
+    async function simulateRule(id, sendEmail, btn) {
+      btn.disabled = true;
+      try {
+        const res = await fetch(`/api/rules/${encodeURIComponent(id)}/simulate?send_email=${sendEmail}`, { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          renderRunResult(null, data.error || 'Error simulando encuesta.');
+          return;
+        }
+        renderRunResult(data);
+        refreshLogs();
+      } catch (e) {
+        renderRunResult(null, 'Error de red al simular la encuesta.');
+      } finally {
+        btn.disabled = false;
       }
-      alert(
-        `Grupo: ${data.rule.group_name}\n` +
-        `Avisar: ${data.decision.should_notify ? 'SÍ' : 'NO'}\n` +
-        `Correo enviado: ${data.email_sent ? 'SÍ' : 'NO (Dry Run o sin novedades)'}\n` +
-        `Encuestas detectadas: ${data.decision.polls_detected}\n` +
-        `Tokens estimados: ${data.decision.estimated_tokens}\n\n` +
-        `Resumen:\n${data.decision.summary}`
-      );
-      refreshLogs();
+    }
+
+    async function runRule(id, dryRun, btn) {
+      btn.disabled = true;
+      try {
+        const res = await fetch(`/api/rules/${encodeURIComponent(id)}/run?dry_run=${dryRun}`, { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          renderRunResult(null, data.error || 'Error ejecutando el repaso de 24h.');
+          return;
+        }
+        renderRunResult(data);
+        refreshLogs();
+      } catch (e) {
+        renderRunResult(null, 'Error de red al ejecutar el repaso.');
+      } finally {
+        btn.disabled = false;
+      }
     }
 
     refreshStatus();

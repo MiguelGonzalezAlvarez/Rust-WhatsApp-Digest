@@ -160,6 +160,8 @@ pub struct DigestLogEntry {
     pub used_llm: bool,
     pub estimated_tokens: usize,
     pub summary: String,
+    #[serde(default)]
+    pub is_scheduled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

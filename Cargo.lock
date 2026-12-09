@@ -2991,13 +2991,16 @@ name = "whatsapp-digest"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "clap",
  "dirs",
+ "http-body-util",
  "open",
  "serde",
  "serde_json",
  "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "whatsapp-digest-core",

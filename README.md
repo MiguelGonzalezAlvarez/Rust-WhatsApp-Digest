@@ -8,7 +8,7 @@ Diseñada como un proyecto open-source operado bajo el enfoque de **AI Software 
 
 ## ✨ Características Principales
 
-- **Flujo en 3 pasos:** Introduce el nombre del grupo, tu correo de destino y una breve descripción de qué quieres detectar → escanea el QR estilo WhatsApp Web → olvídate.
+- **Flujo en 4 pasos:** Añade un grupo y qué quieres detectar → escanea el QR de WhatsApp → configura tu correo SMTP e IA → simula una encuesta real o deja el repaso diario automático.
 - **Consumo mínimo de tokens (Zero-Token Pre-Filter):**
   - Los días sin actividad o solo con ruido (*"jaja"*, *"ok"*, stickers, emojis) terminan en local con **0 tokens**.
   - Las **encuestas nativas de WhatsApp** se detectan directamente por protocolo sin gastar IA.
@@ -45,9 +45,15 @@ Rust-WhatsApp-Digest/
 cargo run --release --bin whatsapp-digest
 ```
 Se abrirá automáticamente el panel en `http://127.0.0.1:3742`:
-1. Añade tus grupos (por ejemplo, `"Amigos de Muros"`, `"Iturraldes House Festival"`), tu correo y qué quieres que detecte.
-2. Configura tu SMTP (por ejemplo, Gmail con *Contraseña de aplicación*) y opcionalmente tu API Key de Gemini Flash (o deja el modo *Solo encuestas* a 0 tokens).
-3. Escanea el QR desde **WhatsApp → Dispositivos vinculados**.
+1. Añade tus grupos (con los accesos rápidos o escribiendo el nombre exacto), tu correo y qué quieres que detecte.
+2. Escanea el QR desde **WhatsApp → Dispositivos vinculados**.
+3. Configura tu SMTP (por ejemplo, Gmail con *Contraseña de aplicación*) y tu motor de IA (Gemini Flash, Ollama local o *Solo encuestas* a 0 tokens).
+4. Verifica el flujo en un clic con los botones de **Simular encuesta** o **Ejecutar repaso de últimas 24h**.
+
+### ⚡ Prueba tu primer email en 2 minutos
+1. **Crea una Contraseña de aplicación en Gmail:** activa la verificación en 2 pasos en tu cuenta de Google, entra en `myaccount.google.com/apppasswords` y genera una clave de 16 caracteres (no uses tu contraseña normal).
+2. **Guarda y prueba tu SMTP (Paso 3):** introduce `smtp.gmail.com`, puerto `587`, tu correo Gmail y la Contraseña de aplicación, pulsa **Guardar ajustes** y luego **Probar envío de email** para confirmar al instante que el correo llega a tu bandeja.
+3. **Simula una encuesta real (Paso 4):** añade un grupo en el Paso 1 y pulsa **Simular encuesta (solo vista)** para ver la detección a **0 tokens**, o **Simular encuesta y enviar email real** para recibir un digest de ejemplo directamente en tu correo sin esperar actividad en el grupo.
 
 ### Modo demonio silencioso (sin abrir navegador)
 ```bash

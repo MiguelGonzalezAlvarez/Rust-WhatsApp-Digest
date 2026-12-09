@@ -28,6 +28,23 @@ struct RunQuery {
     dry_run: bool,
 }
 
+#[derive(Deserialize)]
+struct SimulateQuery {
+    #[serde(default = "default_true")]
+    send_email: bool,
+}
+
+#[derive(Deserialize)]
+struct TestEmailPayload {
+    recipient: String,
+}
+
+#[derive(Serialize)]
+struct TestEmailResponse {
+    ok: bool,
+    recipient: String,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -68,7 +85,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/rules", get(list_rules).post(create_rule))
         .route("/api/rules/{id}", delete(delete_rule))
         .route("/api/rules/{id}/run", post(run_rule))
+        .route("/api/rules/{id}/simulate", post(simulate_rule))
         .route("/api/settings", get(get_settings).put(update_settings))
+        .route("/api/settings/test-email", post(send_test_email))
         .route("/api/logs", get(list_logs))
         .with_state(state)
 }
@@ -140,6 +159,19 @@ async fn run_rule(
         .map_err(internal_error)
 }
 
+async fn simulate_rule(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<SimulateQuery>,
+) -> Result<Json<whatsapp_digest_core::DigestRunResult>, (StatusCode, Json<ApiError>)> {
+    state
+        .pipeline
+        .simulate_poll_and_run(&id, query.send_email)
+        .await
+        .map(Json)
+        .map_err(internal_error)
+}
+
 async fn get_settings(
     State(state): State<AppState>,
 ) -> Result<Json<PublicSettings>, (StatusCode, Json<ApiError>)> {
@@ -176,6 +208,30 @@ async fn update_settings(
     Ok(Json(PublicSettings::from(&updated)))
 }
 
+async fn send_test_email(
+    State(state): State<AppState>,
+    Json(payload): Json<TestEmailPayload>,
+) -> Result<Json<TestEmailResponse>, (StatusCode, Json<ApiError>)> {
+    let recipient = payload.recipient.trim();
+    if recipient.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiError {
+                error: "Debes indicar un correo destinatario para la prueba.".to_string(),
+            }),
+        ));
+    }
+    state
+        .pipeline
+        .send_test_email(recipient)
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(TestEmailResponse {
+        ok: true,
+        recipient: recipient.to_string(),
+    }))
+}
+
 async fn list_logs(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<whatsapp_digest_core::DigestLogEntry>>, (StatusCode, Json<ApiError>)> {
@@ -184,4 +240,338 @@ async fn list_logs(
         .list_digest_logs(30)
         .map(Json)
         .map_err(internal_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use anyhow::Result;
+    use async_trait::async_trait;
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use http_body_util::BodyExt;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+    use whatsapp_digest_core::{DigestDecision, EmailNotifier, SmartAnalyzer, WatchRule};
+
+    use super::*;
+
+    struct MockNotifier {
+        digest_calls: AtomicUsize,
+        test_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl EmailNotifier for MockNotifier {
+        async fn send_digest(
+            &self,
+            _rule: &WatchRule,
+            _decision: &DigestDecision,
+            _settings: &AppSettings,
+        ) -> Result<()> {
+            self.digest_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn send_test_email(&self, _recipient: &str, _settings: &AppSettings) -> Result<()> {
+            self.test_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn test_app() -> (Router, Arc<MockNotifier>) {
+        let storage = Storage::open_in_memory().expect("in-memory sqlite");
+        let bridge = WhatsAppBridge::new();
+        let notifier = Arc::new(MockNotifier {
+            digest_calls: AtomicUsize::new(0),
+            test_calls: AtomicUsize::new(0),
+        });
+        let pipeline = DigestPipeline::new(
+            storage.clone(),
+            Arc::new(SmartAnalyzer::new()),
+            notifier.clone(),
+        );
+        let router = build_router(AppState {
+            storage,
+            bridge,
+            pipeline,
+        });
+        (router, notifier)
+    }
+
+    async fn read_body_string(res: axum::response::Response) -> String {
+        let bytes = res
+            .into_body()
+            .collect()
+            .await
+            .expect("collect body")
+            .to_bytes();
+        String::from_utf8(bytes.to_vec()).expect("utf8 body")
+    }
+
+    #[tokio::test]
+    async fn status_endpoint_returns_connection_and_known_groups() {
+        let (app, _) = test_app();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&read_body_string(res).await).unwrap();
+        assert_eq!(body["connection"]["state"], "disconnected");
+        assert!(body["known_groups"].is_array());
+    }
+
+    #[tokio::test]
+    async fn rules_crud_and_simulate_without_email() {
+        let (app, notifier) = test_app();
+
+        // Reject empty fields
+        let bad_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/rules")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "group_name": "  ",
+                            "recipient_email": "tu@gmail.com",
+                            "tracking_description": "Cenas"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
+
+        // Create rule
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/rules")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "group_name": "Amigos de Muros",
+                            "recipient_email": "tu@gmail.com",
+                            "tracking_description": "Cenas o encuestas",
+                            "digest_hour": 21,
+                            "digest_minute": 30
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+        let created: Value = serde_json::from_str(&read_body_string(create_res).await).unwrap();
+        let rule_id = created["id"].as_str().unwrap().to_string();
+
+        // List rules
+        let list_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/rules")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let listed: Value = serde_json::from_str(&read_body_string(list_res).await).unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["group_name"], "Amigos de Muros");
+
+        // Simulate poll with send_email=false
+        let sim_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/rules/{rule_id}/simulate?send_email=false"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sim_res.status(), StatusCode::OK);
+        let sim_body: Value = serde_json::from_str(&read_body_string(sim_res).await).unwrap();
+        assert_eq!(sim_body["decision"]["should_notify"], true);
+        assert_eq!(sim_body["decision"]["polls_detected"], 1);
+        assert_eq!(sim_body["decision"]["estimated_tokens"], 0);
+        assert_eq!(sim_body["email_sent"], false);
+        assert_eq!(sim_body["dry_run"], true);
+        assert_eq!(notifier.digest_calls.load(Ordering::SeqCst), 0);
+
+        // Delete rule
+        let del_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/rules/{rule_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+
+        // Deleting again returns 404
+        let del_missing = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/rules/{rule_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn settings_mask_secrets_and_never_return_plaintext() {
+        let (app, notifier) = test_app();
+        let secret_smtp_pass = "super-secret-app-password-999";
+        let secret_llm_key = "AIza-super-secret-key-123";
+
+        // PUT settings with real secrets
+        let put_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "smtp_host": "smtp.gmail.com",
+                            "smtp_port": 587,
+                            "smtp_username": "tu@gmail.com",
+                            "smtp_password": secret_smtp_pass,
+                            "smtp_from": "tu@gmail.com",
+                            "llm_provider": "gemini_flash",
+                            "llm_api_key": secret_llm_key,
+                            "llm_model": "gemini-2.5-flash",
+                            "llm_base_url": "http://127.0.0.1:11434/v1"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_res.status(), StatusCode::OK);
+        let put_raw = read_body_string(put_res).await;
+        assert!(!put_raw.contains(secret_smtp_pass));
+        assert!(!put_raw.contains(secret_llm_key));
+        let put_json: Value = serde_json::from_str(&put_raw).unwrap();
+        assert_eq!(put_json["has_smtp_password"], true);
+        assert_eq!(put_json["has_llm_api_key"], true);
+        assert!(put_json.get("smtp_password").is_none());
+        assert!(put_json.get("llm_api_key").is_none());
+
+        // GET settings also masks secrets
+        let get_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+        let get_raw = read_body_string(get_res).await;
+        assert!(!get_raw.contains(secret_smtp_pass));
+        assert!(!get_raw.contains(secret_llm_key));
+        let get_json: Value = serde_json::from_str(&get_raw).unwrap();
+        assert_eq!(get_json["has_smtp_password"], true);
+        assert_eq!(get_json["has_llm_api_key"], true);
+
+        // PUT settings with null secrets preserves existing secrets
+        let preserve_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "smtp_host": "smtp.gmail.com",
+                            "smtp_port": 587,
+                            "smtp_username": "tu@gmail.com",
+                            "smtp_password": null,
+                            "smtp_from": "tu@gmail.com",
+                            "llm_provider": "polls_only",
+                            "llm_api_key": null,
+                            "llm_model": "gemini-2.5-flash",
+                            "llm_base_url": "http://127.0.0.1:11434/v1"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preserve_res.status(), StatusCode::OK);
+        let preserve_json: Value =
+            serde_json::from_str(&read_body_string(preserve_res).await).unwrap();
+        assert_eq!(preserve_json["has_smtp_password"], true);
+        assert_eq!(preserve_json["has_llm_api_key"], true);
+
+        // POST /api/settings/test-email rejects empty recipient and sends for valid one
+        let empty_test_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/settings/test-email")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "recipient": "   " }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_test_res.status(), StatusCode::BAD_REQUEST);
+
+        let ok_test_res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/settings/test-email")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "recipient": "tu@gmail.com" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_test_res.status(), StatusCode::OK);
+        let ok_test_json: Value =
+            serde_json::from_str(&read_body_string(ok_test_res).await).unwrap();
+        assert_eq!(ok_test_json["ok"], true);
+        assert_eq!(ok_test_json["recipient"], "tu@gmail.com");
+        assert_eq!(notifier.test_calls.load(Ordering::SeqCst), 1);
+    }
 }

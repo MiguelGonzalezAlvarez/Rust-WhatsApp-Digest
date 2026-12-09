@@ -198,9 +198,50 @@ pub fn render_qr_svg(code: &str) -> Result<String> {
     Ok(image)
 }
 
+/// Recursively unwraps WhatsApp container messages (`ephemeral_message`,
+/// `view_once_message`, `view_once_message_v2`, `device_sent_message`) up to a
+/// safe nesting limit so polls and text inside disappearing-message groups are
+/// always captured.
+fn unwrap_message(
+    mut msg: &whatsapp_rust::waproto::whatsapp::Message,
+) -> &whatsapp_rust::waproto::whatsapp::Message {
+    const MAX_UNWRAP_DEPTH: usize = 16;
+
+    for _ in 0..MAX_UNWRAP_DEPTH {
+        let next = msg
+            .ephemeral_message
+            .as_option()
+            .and_then(|m| m.message.as_option())
+            .or_else(|| {
+                msg.view_once_message
+                    .as_option()
+                    .and_then(|m| m.message.as_option())
+            })
+            .or_else(|| {
+                msg.view_once_message_v2
+                    .as_option()
+                    .and_then(|m| m.message.as_option())
+            })
+            .or_else(|| {
+                msg.device_sent_message
+                    .as_option()
+                    .and_then(|m| m.message.as_option())
+            });
+
+        match next {
+            Some(inner) => msg = inner,
+            None => break,
+        }
+    }
+
+    msg
+}
+
 fn extract_message_payload(
     msg: &whatsapp_rust::waproto::whatsapp::Message,
 ) -> (String, bool, Vec<String>) {
+    let msg = unwrap_message(msg);
+
     let poll = msg
         .poll_creation_message
         .as_option()
@@ -224,6 +265,7 @@ fn extract_message_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use whatsapp_rust::waproto::whatsapp as wa;
 
     #[test]
     fn renders_valid_svg_qr_code() -> Result<()> {
@@ -231,5 +273,64 @@ mod tests {
         assert!(svg.contains("<svg"));
         assert!(svg.contains("</svg>"));
         Ok(())
+    }
+
+    #[test]
+    fn extracts_poll_wrapped_in_ephemeral_and_device_sent_messages() {
+        let mut opt_yes = wa::message::poll_creation_message::Option::default();
+        opt_yes.option_name = Some("Voy".to_string());
+        let mut opt_no = wa::message::poll_creation_message::Option::default();
+        opt_no.option_name = Some("No puedo".to_string());
+
+        let mut poll = wa::message::PollCreationMessage::default();
+        poll.name = Some("¿Cena este viernes?".to_string());
+        poll.options = vec![opt_yes, opt_no];
+
+        let mut inner = wa::Message::default();
+        inner.poll_creation_message_v3 = poll.into();
+
+        // Wrap in view_once_message_v2 -> ephemeral_message -> device_sent_message
+        let mut view_once = wa::message::FutureProofMessage::default();
+        view_once.message = inner.into();
+        let mut view_once_wrapper = wa::Message::default();
+        view_once_wrapper.view_once_message_v2 = view_once.into();
+
+        let mut ephemeral = wa::message::FutureProofMessage::default();
+        ephemeral.message = view_once_wrapper.into();
+        let mut ephemeral_wrapper = wa::Message::default();
+        ephemeral_wrapper.ephemeral_message = ephemeral.into();
+
+        let mut device_sent = wa::message::DeviceSentMessage::default();
+        device_sent.message = ephemeral_wrapper.into();
+        let mut outer = wa::Message::default();
+        outer.device_sent_message = device_sent.into();
+
+        let (question, is_poll, options) = extract_message_payload(&outer);
+        assert!(is_poll);
+        assert_eq!(question, "¿Cena este viernes?");
+        assert_eq!(options, vec!["Voy".to_string(), "No puedo".to_string()]);
+    }
+
+    #[test]
+    fn extracts_poll_wrapped_in_view_once_message() {
+        let mut opt = wa::message::poll_creation_message::Option::default();
+        opt.option_name = Some("Sábado".to_string());
+
+        let mut poll = wa::message::PollCreationMessage::default();
+        poll.name = Some("¿Qué día?".to_string());
+        poll.options = vec![opt];
+
+        let mut inner = wa::Message::default();
+        inner.poll_creation_message = poll.into();
+
+        let mut view_once = wa::message::FutureProofMessage::default();
+        view_once.message = inner.into();
+        let mut outer = wa::Message::default();
+        outer.view_once_message = view_once.into();
+
+        let (question, is_poll, options) = extract_message_payload(&outer);
+        assert!(is_poll);
+        assert_eq!(question, "¿Qué día?");
+        assert_eq!(options, vec!["Sábado".to_string()]);
     }
 }
