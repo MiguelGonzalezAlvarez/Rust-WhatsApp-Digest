@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,7 @@ pub struct AppState {
     pub bridge: WhatsAppBridge,
     pub pipeline: DigestPipeline,
     pub autostart: Arc<dyn AutostartManager>,
+    pub auth_token: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -64,6 +66,11 @@ struct TestNotificationResponse {
 
 fn default_true() -> bool {
     true
+}
+
+#[derive(Deserialize)]
+struct LoginPayload {
+    token: String,
 }
 
 #[derive(Deserialize)]
@@ -115,6 +122,9 @@ fn internal_error(err: anyhow::Error) -> (StatusCode, Json<ApiError>) {
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .route("/healthz", get(healthz))
+        .route("/api/login", post(login_route))
+        .route("/api/logout", post(logout_route))
         .route("/", get(index_page))
         .route("/api/status", get(get_status))
         .route("/api/rules", get(list_rules).post(create_rule))
@@ -133,7 +143,335 @@ pub fn build_router(state: AppState) -> Router {
             post(send_test_notification),
         )
         .route("/api/logs", get(list_logs))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth_guard_middleware,
+        ))
+        .layer(axum::middleware::from_fn(csrf_guard_middleware))
         .with_state(state)
+}
+
+async fn healthz() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "ok",
+            "app": "rust-whatsapp-digest"
+        })),
+    )
+}
+
+async fn login_route(
+    State(state): State<AppState>,
+    Json(payload): Json<LoginPayload>,
+) -> Result<Response, (StatusCode, Json<ApiError>)> {
+    if let Some(ref expected) = state.auth_token {
+        if !constant_time_eq(&payload.token, expected) {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(ApiError {
+                    error: "Invalid access token".to_string(),
+                }),
+            ));
+        }
+    }
+
+    let cookie_val = state.auth_token.as_deref().unwrap_or(&payload.token);
+    let cookie_header =
+        format!("rwd_session={cookie_val}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000");
+
+    let mut response = Json(serde_json::json!({ "ok": true })).into_response();
+    if let Ok(val) = header::HeaderValue::from_str(&cookie_header) {
+        response.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    Ok(response)
+}
+
+async fn logout_route() -> impl IntoResponse {
+    let mut response = Json(serde_json::json!({ "ok": true })).into_response();
+    if let Ok(val) =
+        header::HeaderValue::from_str("rwd_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
+    {
+        response.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    response
+}
+
+async fn csrf_guard_middleware(request: Request, next: Next) -> Response {
+    let method = request.method();
+    if method == Method::POST
+        || method == Method::PUT
+        || method == Method::DELETE
+        || method == Method::PATCH
+    {
+        if let Some(origin_header) = request.headers().get(header::ORIGIN) {
+            let origin_str = match origin_header.to_str() {
+                Ok(s) => s,
+                Err(_) => {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(ApiError {
+                            error: "Cross-origin request rejected: invalid Origin header"
+                                .to_string(),
+                        }),
+                    )
+                        .into_response();
+                }
+            };
+
+            let host_str = request
+                .headers()
+                .get("x-forwarded-host")
+                .and_then(|h| h.to_str().ok())
+                .and_then(|h| h.split(',').next())
+                .map(str::trim)
+                .or_else(|| {
+                    request
+                        .headers()
+                        .get(header::HOST)
+                        .and_then(|h| h.to_str().ok())
+                })
+                .or_else(|| request.uri().authority().map(|a| a.as_str()));
+
+            let matches = match host_str {
+                Some(host) => origin_matches_host(origin_str, host),
+                None => false,
+            };
+
+            if !matches {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(ApiError {
+                        error: "Cross-origin request rejected: Origin does not match Host"
+                            .to_string(),
+                    }),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    next.run(request).await
+}
+
+async fn auth_guard_middleware(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let expected = match state.auth_token.as_deref() {
+        Some(token) if !token.trim().is_empty() => token.trim(),
+        _ => return next.run(request).await, // Frictionless local mode when unset
+    };
+
+    let path = request.uri().path();
+    if path == "/healthz" || path == "/api/login" {
+        return next.run(request).await;
+    }
+
+    // 1. Check Bearer token
+    if let Some(bearer) = extract_bearer_token(request.headers()) {
+        if constant_time_eq(bearer, expected) {
+            return next.run(request).await;
+        }
+    }
+
+    // 2. Check Cookie token
+    if let Some(cookie) = extract_cookie_token(request.headers()) {
+        if constant_time_eq(cookie, expected) {
+            return next.run(request).await;
+        }
+    }
+
+    // 3. Check Query token (e.g. ?token=...)
+    let query_token = extract_query_token(request.uri());
+    if let Some(ref q_token) = query_token {
+        if constant_time_eq(q_token, expected) {
+            let mut response = next.run(request).await;
+            let cookie_header =
+                format!("rwd_session={expected}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000");
+            if let Ok(val) = header::HeaderValue::from_str(&cookie_header) {
+                response.headers_mut().insert(header::SET_COOKIE, val);
+            }
+            return response;
+        }
+    }
+
+    // Unauthorized
+    let accepts_html = request
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|a| a.to_str().ok())
+        .map(|a| a.contains("text/html"))
+        .unwrap_or(false);
+
+    if accepts_html && path == "/" {
+        let mut response = (StatusCode::UNAUTHORIZED, Html(login_page_html())).into_response();
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            header::HeaderValue::from_static("Bearer realm=\"Rust-WhatsApp-Digest\""),
+        );
+        response
+    } else {
+        let mut response = (
+            StatusCode::UNAUTHORIZED,
+            Json(ApiError {
+                error: "Unauthorized: missing or invalid access token".to_string(),
+            }),
+        )
+            .into_response();
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            header::HeaderValue::from_static("Bearer realm=\"Rust-WhatsApp-Digest\""),
+        );
+        response
+    }
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let a_bytes = a.as_bytes();
+    let b_bytes = b.as_bytes();
+    if a_bytes.len() != b_bytes.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a_bytes.iter().zip(b_bytes.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_bearer_token<'a>(headers: &'a HeaderMap) -> Option<&'a str> {
+    let auth = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    if let Some(token) = auth.strip_prefix("Bearer ") {
+        Some(token.trim())
+    } else if let Some(token) = auth.strip_prefix("bearer ") {
+        Some(token.trim())
+    } else {
+        None
+    }
+}
+
+fn extract_cookie_token<'a>(headers: &'a HeaderMap) -> Option<&'a str> {
+    let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
+    for pair in cookie_header.split(';') {
+        let mut parts = pair.trim().splitn(2, '=');
+        if let (Some(name), Some(val)) = (parts.next(), parts.next()) {
+            let name = name.trim();
+            if name == "rwd_session" || name == "session" || name == "auth_token" {
+                return Some(val.trim());
+            }
+        }
+    }
+    None
+}
+
+fn extract_query_token(uri: &axum::http::Uri) -> Option<String> {
+    let query = uri.query()?;
+    for pair in query.split('&') {
+        let mut parts = pair.splitn(2, '=');
+        if let (Some(name), Some(val)) = (parts.next(), parts.next()) {
+            let name = name.trim();
+            if name == "token" || name == "access_token" {
+                return Some(urlencoding_decode(val));
+            }
+        }
+    }
+    None
+}
+
+fn urlencoding_decode(s: &str) -> String {
+    let mut result = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            let hex: String = chars.by_ref().take(2).collect();
+            if hex.len() == 2 {
+                if let Ok(byte) = u8::from_str_radix(&hex, 16) {
+                    result.push(byte as char);
+                    continue;
+                }
+            }
+            result.push('%');
+            result.push_str(&hex);
+        } else if c == '+' {
+            result.push(' ');
+        } else {
+            result.push(c);
+        }
+    }
+    result
+}
+
+fn origin_matches_host(origin_str: &str, host_str: &str) -> bool {
+    let (origin_authority, default_port) =
+        if let Some(stripped) = origin_str.strip_prefix("http://") {
+            (stripped.trim_end_matches('/'), "80")
+        } else if let Some(stripped) = origin_str.strip_prefix("https://") {
+            (stripped.trim_end_matches('/'), "443")
+        } else {
+            return false;
+        };
+
+    if origin_authority.eq_ignore_ascii_case(host_str) {
+        return true;
+    }
+
+    let host_norm = if let Some(stripped) = host_str.strip_suffix(&format!(":{default_port}")) {
+        stripped
+    } else {
+        host_str
+    };
+    let origin_norm =
+        if let Some(stripped) = origin_authority.strip_suffix(&format!(":{default_port}")) {
+            stripped
+        } else {
+            origin_authority
+        };
+
+    origin_norm.eq_ignore_ascii_case(host_norm)
+}
+
+fn login_page_html() -> &'static str {
+    r#"<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Acceso protegido — Rust-WhatsApp-Digest</title>
+  <style>
+    body {
+      margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+      background: #070d19; color: #f8fafc; font-family: system-ui, -apple-system, sans-serif;
+    }
+    .card {
+      background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; padding: 32px;
+      max-width: 420px; width: 90%; box-shadow: 0 8px 30px rgba(0,0,0,0.5); text-align: center;
+    }
+    h1 { font-size: 1.25rem; margin-top: 0; margin-bottom: 8px; color: #f8fafc; }
+    p { font-size: 0.88rem; color: #94a3b8; margin-bottom: 24px; }
+    input {
+      width: 100%; box-sizing: border-box; padding: 10px 14px; border-radius: 8px;
+      border: 1px solid #334155; background: #080f1e; color: #fff; font-size: 0.95rem; margin-bottom: 16px;
+    }
+    button {
+      width: 100%; padding: 10px 16px; border-radius: 8px; border: none;
+      background: #10b981; color: #fff; font-weight: 600; font-size: 0.95rem; cursor: pointer;
+    }
+    button:hover { background: #059669; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>🦀 Rust-WhatsApp-Digest</h1>
+    <p>Acceso protegido con token de autenticación (<code>RWD_ACCESS_TOKEN</code>).</p>
+    <form method="GET" action="/">
+      <input type="password" name="token" placeholder="Introduce tu token de acceso" required autofocus />
+      <button type="submit">Acceder al panel</button>
+    </form>
+  </div>
+</body>
+</html>"#
 }
 
 async fn index_page() -> Html<&'static str> {
@@ -499,8 +837,9 @@ mod tests {
         }
     }
 
-    fn test_app_with_autostart(
+    fn test_app_with_autostart_and_token(
         autostart: Arc<dyn AutostartManager>,
+        auth_token: Option<String>,
     ) -> (Router, Arc<MockNotifier>) {
         let storage = Storage::open_in_memory().expect("in-memory sqlite");
         let bridge = WhatsAppBridge::new();
@@ -519,12 +858,23 @@ mod tests {
             bridge,
             pipeline,
             autostart,
+            auth_token,
         });
         (router, notifier)
     }
 
+    fn test_app_with_autostart(
+        autostart: Arc<dyn AutostartManager>,
+    ) -> (Router, Arc<MockNotifier>) {
+        test_app_with_autostart_and_token(autostart, None)
+    }
+
     fn test_app() -> (Router, Arc<MockNotifier>) {
         test_app_with_autostart(MockAutostart::supported(false))
+    }
+
+    fn test_app_with_token(token: &str) -> (Router, Arc<MockNotifier>) {
+        test_app_with_autostart_and_token(MockAutostart::supported(false), Some(token.to_string()))
     }
 
     async fn read_body_string(res: axum::response::Response) -> String {
@@ -1070,5 +1420,313 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(srv_put.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn token_auth_enforces_auth_allows_healthz_and_accepts_bearer_or_cookie() {
+        let token = "test-secret-token-xyz-123";
+        let (app, _) = test_app_with_token(token);
+
+        // 1. /healthz check is exempt from auth
+        let health_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health_res.status(), StatusCode::OK);
+        let health_body: Value = serde_json::from_str(&read_body_string(health_res).await).unwrap();
+        assert_eq!(health_body["status"], "ok");
+
+        // 2. Unauthenticated GET /api/status returns 401 Unauthorized
+        let unauth_api = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_api.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unauth_api.headers().get("www-authenticate").unwrap(),
+            "Bearer realm=\"Rust-WhatsApp-Digest\""
+        );
+
+        // 3. Unauthenticated GET / returns 401 Unauthorized
+        let unauth_ui = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(unauth_ui.status(), StatusCode::UNAUTHORIZED);
+
+        // 4. Invalid Bearer token returns 401
+        let invalid_bearer = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/status")
+                    .header("authorization", "Bearer invalid-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid_bearer.status(), StatusCode::UNAUTHORIZED);
+
+        // 5. Valid Bearer token succeeds with 200 OK
+        let valid_bearer = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/status")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(valid_bearer.status(), StatusCode::OK);
+
+        // 6. Valid HttpOnly session cookie succeeds with 200 OK
+        let valid_cookie = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/status")
+                    .header("cookie", format!("rwd_session={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(valid_cookie.status(), StatusCode::OK);
+
+        // 7. GET /?token=<token> succeeds with 200 OK and sets HttpOnly cookie
+        let query_auth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/?token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(query_auth.status(), StatusCode::OK);
+        let set_cookie = query_auth
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(set_cookie.contains(&format!("rwd_session={token}")));
+        assert!(set_cookie.contains("HttpOnly"));
+
+        // 8. POST /api/login with valid token returns 200 and sets cookie
+        let login_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "token": token }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_res.status(), StatusCode::OK);
+        let login_cookie = login_res
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(login_cookie.contains(&format!("rwd_session={token}")));
+
+        // 9. POST /api/login with invalid token returns 401 Unauthorized
+        let login_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "token": "wrong" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_bad.status(), StatusCode::UNAUTHORIZED);
+
+        // 10. POST /api/logout clears session cookie
+        let logout_res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/logout")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(logout_res.status(), StatusCode::OK);
+        let logout_cookie = logout_res
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(logout_cookie.contains("Max-Age=0"));
+    }
+
+    #[tokio::test]
+    async fn csrf_guard_rejects_cross_origin_mutating_requests() {
+        let (app, _) = test_app();
+
+        // 1. Cross-origin POST /api/rules returns 403 Forbidden
+        let csrf_post = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/rules")
+                    .header("host", "127.0.0.1:3742")
+                    .header("origin", "http://evil-attacker.com")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "group_name": "Hack Group",
+                            "tracking_description": "Pwn"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(csrf_post.status(), StatusCode::FORBIDDEN);
+        let err_body: Value = serde_json::from_str(&read_body_string(csrf_post).await).unwrap();
+        assert!(err_body["error"].as_str().unwrap().contains("Cross-origin"));
+
+        // 2. Cross-origin PUT /api/settings returns 403 Forbidden
+        let csrf_put = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/settings/autostart")
+                    .header("host", "127.0.0.1:3742")
+                    .header("origin", "http://evil-attacker.com")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "enabled": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(csrf_put.status(), StatusCode::FORBIDDEN);
+
+        // 3. Cross-origin DELETE /api/rules/1 returns 403 Forbidden
+        let csrf_delete = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/rules/1")
+                    .header("host", "127.0.0.1:3742")
+                    .header("origin", "http://evil-attacker.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(csrf_delete.status(), StatusCode::FORBIDDEN);
+
+        // 4. Origin: null (e.g. opaque sandboxed iframe) returns 403 Forbidden
+        let null_origin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/rules")
+                    .header("host", "127.0.0.1:3742")
+                    .header("origin", "null")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(null_origin.status(), StatusCode::FORBIDDEN);
+
+        // 5. Same-origin matching POST request passes CSRF guard (creates rule or validates payload)
+        let same_origin_post = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/rules")
+                    .header("host", "127.0.0.1:3742")
+                    .header("origin", "http://127.0.0.1:3742")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "group_name": "Valid Group",
+                            "recipient_email": "test@example.com",
+                            "tracking_description": "Valid events"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(same_origin_post.status(), StatusCode::CREATED);
+
+        // 6. Mutating request with NO Origin header passes CSRF guard (e.g. curl/backend calls)
+        let no_origin_post = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/rules")
+                    .header("host", "127.0.0.1:3742")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "group_name": "CLI Group",
+                            "recipient_email": "test@example.com",
+                            "tracking_description": "CLI events"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_origin_post.status(), StatusCode::CREATED);
+
+        // 7. Non-mutating GET requests with foreign Origin are NOT blocked by CSRF guard
+        let get_with_origin = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/status")
+                    .header("host", "127.0.0.1:3742")
+                    .header("origin", "http://evil-attacker.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_with_origin.status(), StatusCode::OK);
     }
 }

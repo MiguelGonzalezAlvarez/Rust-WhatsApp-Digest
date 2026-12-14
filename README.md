@@ -72,16 +72,21 @@ En el **Paso 1** (o en **Paso 4 → Ajustes avanzados**) puedes cambiar de canal
 cargo run --release --bin whatsapp-digest -- --no-browser
 ```
 
-### Modo servidor 24/7 con Docker y variables de entorno SMTP
+### Modo servidor 24/7 con Docker y seguridad por token
 ```bash
 docker compose up -d
 ```
-Para despliegues 24/7 en servidor (VPS / Docker), copia [`.env.example`](./.env.example) a `.env` (nunca se commitea) y define tus credenciales SMTP a nivel de servidor; se usan automáticamente como respaldo si los campos SMTP en la base de datos están vacíos:
-- `RWD_SMTP_HOST` (ej. `smtp-relay.brevo.com` o `smtp.resend.com`)
-- `RWD_SMTP_PORT` (ej. `587`)
-- `RWD_SMTP_USERNAME`
-- `RWD_SMTP_PASSWORD`
-- `RWD_SMTP_FROM`
+Por defecto, `docker-compose.yml` enlaza el puerto exclusivamente a `127.0.0.1:3742:3742` para evitar la exposición directa a internet no autorizado.
+
+Para despliegues 24/7 en VPS / Docker, copia [`.env.example`](./.env.example) a `.env` (nunca se commitea):
+1. **Autenticación obligatoria en modo `--server`:** Configura `RWD_ACCESS_TOKEN` con una clave robusta (o pasa `--auth-token`). La app protege todas las rutas del panel y de la API mediante cabecera `Authorization: Bearer <token>` o cookie de sesión `HttpOnly` (solo el healthcheck `/healthz` está exento). Si ejecutas `--server` sin token, la app fallará al arrancar salvo que indiques explícitamente `--allow-unauthenticated` (por ejemplo, tras un reverse proxy con auth propia).
+2. **Protección anti-CSRF en peticiones mutantes:** Cualquier petición `POST`, `PUT` o `DELETE` cuya cabecera `Origin` (si está presente) no coincida con el `Host` / `X-Forwarded-Host` se rechaza automáticamente con `403 Forbidden`.
+3. **Respaldo SMTP por variables de entorno:**
+   - `RWD_SMTP_HOST` (ej. `smtp.resend.com` o `smtp-relay.brevo.com`)
+   - `RWD_SMTP_PORT` (ej. `587`)
+   - `RWD_SMTP_USERNAME`
+   - `RWD_SMTP_PASSWORD`
+   - `RWD_SMTP_FROM`
 
 ---
 

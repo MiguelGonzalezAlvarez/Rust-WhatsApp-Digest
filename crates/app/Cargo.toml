@@ -14,7 +14,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 auto-launch = "0.6"
 axum = "0.8"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 dirs = "6"
 open = "5"
 serde.workspace = true
