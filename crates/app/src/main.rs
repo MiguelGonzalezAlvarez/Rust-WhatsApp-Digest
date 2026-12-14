@@ -29,6 +29,14 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     server: bool,
 
+    /// Optional access token for web UI and API authentication (can also be set via RWD_ACCESS_TOKEN env var).
+    #[arg(long, env = "RWD_ACCESS_TOKEN")]
+    auth_token: Option<String>,
+
+    /// Allow running --server without an access token (WARNING: unauthenticated access to WhatsApp pairing and settings).
+    #[arg(long, default_value_t = false)]
+    allow_unauthenticated: bool,
+
     /// Do not open the browser automatically on startup (ideal for background daemon mode).
     #[arg(long, default_value_t = false)]
     no_browser: bool,
@@ -69,13 +77,41 @@ fn main() -> Result<()> {
         explicit_data_dir,
     ));
 
+    let auth_token = cli
+        .auth_token
+        .as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if cli.server && auth_token.is_none() {
+        if !cli.allow_unauthenticated {
+            anyhow::bail!(
+                "Running in --server mode binds to 0.0.0.0 without authentication. \
+                Set RWD_ACCESS_TOKEN=<token> (or pass --auth-token <token>), \
+                or explicitly pass --allow-unauthenticated if running behind an authenticated reverse proxy."
+            );
+        } else {
+            tracing::warn!(
+                "⚠️  WARNING: Running --server with --allow-unauthenticated! \
+                WhatsApp pairing, group digests, and settings are exposed without authentication."
+            );
+        }
+    } else if auth_token.is_some() {
+        tracing::info!("Access token authentication enabled for web UI and API.");
+    }
+
     let bind_ip = if cli.server {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED)
     } else {
         IpAddr::V4(Ipv4Addr::LOCALHOST)
     };
     let addr = SocketAddr::new(bind_ip, cli.port);
-    let url = format!("http://127.0.0.1:{}", cli.port);
+    let base_url = format!("http://127.0.0.1:{}", cli.port);
+    let browser_url = if let Some(ref token) = auth_token {
+        format!("{base_url}?token={token}")
+    } else {
+        base_url.clone()
+    };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -100,6 +136,7 @@ fn main() -> Result<()> {
             bridge,
             pipeline,
             autostart,
+            auth_token,
         });
 
         let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -138,11 +175,11 @@ fn main() -> Result<()> {
     info!("Data directory: {}", data_dir.display());
 
     if !cli.no_browser && !cli.server {
-        let _ = open::that(&url);
+        let _ = open::that(&browser_url);
     }
 
     if !cli.server && !cli.no_tray {
-        tray::run_tray_loop(url, status_rx, shutdown_rx, shutdown_tx);
+        tray::run_tray_loop(browser_url, status_rx, shutdown_rx, shutdown_tx);
     }
 
     rt.block_on(async {
