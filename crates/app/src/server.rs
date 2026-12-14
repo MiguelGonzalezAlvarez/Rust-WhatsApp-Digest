@@ -165,15 +165,15 @@ async fn login_route(
     State(state): State<AppState>,
     Json(payload): Json<LoginPayload>,
 ) -> Result<Response, (StatusCode, Json<ApiError>)> {
-    if let Some(ref expected) = state.auth_token {
-        if !constant_time_eq(&payload.token, expected) {
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                Json(ApiError {
-                    error: "Invalid access token".to_string(),
-                }),
-            ));
-        }
+    if let Some(ref expected) = state.auth_token
+        && !constant_time_eq(&payload.token, expected)
+    {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(ApiError {
+                error: "Invalid access token".to_string(),
+            }),
+        ));
     }
 
     let cookie_val = state.auth_token.as_deref().unwrap_or(&payload.token);
@@ -199,55 +199,52 @@ async fn logout_route() -> impl IntoResponse {
 
 async fn csrf_guard_middleware(request: Request, next: Next) -> Response {
     let method = request.method();
-    if method == Method::POST
+    let is_mutating = method == Method::POST
         || method == Method::PUT
         || method == Method::DELETE
-        || method == Method::PATCH
-    {
-        if let Some(origin_header) = request.headers().get(header::ORIGIN) {
-            let origin_str = match origin_header.to_str() {
-                Ok(s) => s,
-                Err(_) => {
-                    return (
-                        StatusCode::FORBIDDEN,
-                        Json(ApiError {
-                            error: "Cross-origin request rejected: invalid Origin header"
-                                .to_string(),
-                        }),
-                    )
-                        .into_response();
-                }
-            };
+        || method == Method::PATCH;
 
-            let host_str = request
-                .headers()
-                .get("x-forwarded-host")
-                .and_then(|h| h.to_str().ok())
-                .and_then(|h| h.split(',').next())
-                .map(str::trim)
-                .or_else(|| {
-                    request
-                        .headers()
-                        .get(header::HOST)
-                        .and_then(|h| h.to_str().ok())
-                })
-                .or_else(|| request.uri().authority().map(|a| a.as_str()));
-
-            let matches = match host_str {
-                Some(host) => origin_matches_host(origin_str, host),
-                None => false,
-            };
-
-            if !matches {
+    if is_mutating && let Some(origin_header) = request.headers().get(header::ORIGIN) {
+        let origin_str = match origin_header.to_str() {
+            Ok(s) => s,
+            Err(_) => {
                 return (
                     StatusCode::FORBIDDEN,
                     Json(ApiError {
-                        error: "Cross-origin request rejected: Origin does not match Host"
-                            .to_string(),
+                        error: "Cross-origin request rejected: invalid Origin header".to_string(),
                     }),
                 )
                     .into_response();
             }
+        };
+
+        let host_str = request
+            .headers()
+            .get("x-forwarded-host")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|h| h.split(',').next())
+            .map(str::trim)
+            .or_else(|| {
+                request
+                    .headers()
+                    .get(header::HOST)
+                    .and_then(|h| h.to_str().ok())
+            })
+            .or_else(|| request.uri().authority().map(|a| a.as_str()));
+
+        let matches = match host_str {
+            Some(host) => origin_matches_host(origin_str, host),
+            None => false,
+        };
+
+        if !matches {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ApiError {
+                    error: "Cross-origin request rejected: Origin does not match Host".to_string(),
+                }),
+            )
+                .into_response();
         }
     }
 
@@ -265,36 +262,36 @@ async fn auth_guard_middleware(
     };
 
     let path = request.uri().path();
-    if path == "/healthz" || path == "/api/login" {
+    if path == "/healthz" || path == "/api/login" || path == "/api/logout" {
         return next.run(request).await;
     }
 
     // 1. Check Bearer token
-    if let Some(bearer) = extract_bearer_token(request.headers()) {
-        if constant_time_eq(bearer, expected) {
-            return next.run(request).await;
-        }
+    if let Some(bearer) = extract_bearer_token(request.headers())
+        && constant_time_eq(bearer, expected)
+    {
+        return next.run(request).await;
     }
 
     // 2. Check Cookie token
-    if let Some(cookie) = extract_cookie_token(request.headers()) {
-        if constant_time_eq(cookie, expected) {
-            return next.run(request).await;
-        }
+    if let Some(cookie) = extract_cookie_token(request.headers())
+        && constant_time_eq(cookie, expected)
+    {
+        return next.run(request).await;
     }
 
     // 3. Check Query token (e.g. ?token=...)
     let query_token = extract_query_token(request.uri());
-    if let Some(ref q_token) = query_token {
-        if constant_time_eq(q_token, expected) {
-            let mut response = next.run(request).await;
-            let cookie_header =
-                format!("rwd_session={expected}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000");
-            if let Ok(val) = header::HeaderValue::from_str(&cookie_header) {
-                response.headers_mut().insert(header::SET_COOKIE, val);
-            }
-            return response;
+    if let Some(ref q_token) = query_token
+        && constant_time_eq(q_token, expected)
+    {
+        let mut response = next.run(request).await;
+        let cookie_header =
+            format!("rwd_session={expected}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000");
+        if let Ok(val) = header::HeaderValue::from_str(&cookie_header) {
+            response.headers_mut().insert(header::SET_COOKIE, val);
         }
+        return response;
     }
 
     // Unauthorized
@@ -341,7 +338,7 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-fn extract_bearer_token<'a>(headers: &'a HeaderMap) -> Option<&'a str> {
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     let auth = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     if let Some(token) = auth.strip_prefix("Bearer ") {
         Some(token.trim())
@@ -352,7 +349,7 @@ fn extract_bearer_token<'a>(headers: &'a HeaderMap) -> Option<&'a str> {
     }
 }
 
-fn extract_cookie_token<'a>(headers: &'a HeaderMap) -> Option<&'a str> {
+fn extract_cookie_token(headers: &HeaderMap) -> Option<&str> {
     let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
     for pair in cookie_header.split(';') {
         let mut parts = pair.trim().splitn(2, '=');
@@ -386,11 +383,11 @@ fn urlencoding_decode(s: &str) -> String {
     while let Some(c) = chars.next() {
         if c == '%' {
             let hex: String = chars.by_ref().take(2).collect();
-            if hex.len() == 2 {
-                if let Ok(byte) = u8::from_str_radix(&hex, 16) {
-                    result.push(byte as char);
-                    continue;
-                }
+            if hex.len() == 2
+                && let Ok(byte) = u8::from_str_radix(&hex, 16)
+            {
+                result.push(byte as char);
+                continue;
             }
             result.push('%');
             result.push_str(&hex);
