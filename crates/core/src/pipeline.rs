@@ -3,6 +3,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use chrono::{Duration, Local, Timelike, Utc};
 use serde::Serialize;
+use tokio::sync::watch;
 use tracing::{error, info};
 use uuid::Uuid;
 
@@ -182,12 +183,33 @@ impl DigestPipeline {
 
     /// Background daily scheduler: checks every 60s whether any enabled watch rule
     /// reached its configured local hour:minute and hasn't run yet today.
-    pub fn spawn_scheduler(&self) {
+    /// Exits gracefully when `shutdown_rx` receives `true`.
+    pub fn spawn_scheduler(
+        &self,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
         let pipeline = self.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = async {
+                        while !*shutdown_rx.borrow() {
+                            if shutdown_rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    } => {
+                        info!("scheduler received shutdown signal; stopping");
+                        break;
+                    }
+                }
+
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+
                 let now = Local::now();
                 let today = now.date_naive();
                 let cur_hour = now.hour() as u8;
@@ -202,6 +224,10 @@ impl DigestPipeline {
                 };
 
                 for rule in rules.into_iter().filter(|r| r.enabled) {
+                    if *shutdown_rx.borrow() {
+                        info!("scheduler aborting pending rule checks due to shutdown");
+                        break;
+                    }
                     let reached_time =
                         (cur_hour, cur_min) >= (rule.digest_hour, rule.digest_minute);
                     if !reached_time {
@@ -228,7 +254,8 @@ impl DigestPipeline {
                     }
                 }
             }
-        });
+            info!("scheduler background task finished");
+        })
     }
 }
 
@@ -241,6 +268,7 @@ mod tests {
     use super::*;
     use crate::analyzer::SmartAnalyzer;
     use crate::models::{AppSettings, NewWatchRule, StoredMessage};
+    use crate::notifier::MultiNotifier;
 
     struct CountingNotifier {
         sent: AtomicUsize,
@@ -491,6 +519,43 @@ mod tests {
         pipeline.simulate_poll_and_run(&rule.id, true).await?;
         assert_eq!(ntfy.digests.load(Ordering::SeqCst), 2);
         assert_eq!(smtp.digests.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scheduler_exits_cleanly_on_shutdown_signal() -> Result<()> {
+        let storage = Storage::open_in_memory()?;
+        let pipeline = DigestPipeline::new(
+            storage,
+            Arc::new(SmartAnalyzer::new()),
+            Arc::new(MultiNotifier::new()),
+        );
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = pipeline.spawn_scheduler(shutdown_rx);
+
+        // Send shutdown signal
+        let _ = shutdown_tx.send(true);
+
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
+        assert!(res.is_ok(), "scheduler did not terminate within timeout");
+        assert!(res.unwrap().is_ok(), "scheduler task joined with error");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scheduler_exits_immediately_if_already_shutdown() -> Result<()> {
+        let storage = Storage::open_in_memory()?;
+        let pipeline = DigestPipeline::new(
+            storage,
+            Arc::new(SmartAnalyzer::new()),
+            Arc::new(MultiNotifier::new()),
+        );
+        let (_shutdown_tx, shutdown_rx) = watch::channel(true);
+        let handle = pipeline.spawn_scheduler(shutdown_rx);
+
+        let res = tokio::time::timeout(std::time::Duration::from_millis(500), handle).await;
+        assert!(res.is_ok(), "scheduler did not terminate immediately");
+        assert!(res.unwrap().is_ok(), "scheduler task joined with error");
         Ok(())
     }
 }

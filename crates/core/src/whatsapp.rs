@@ -18,6 +18,7 @@ use crate::storage::Storage;
 pub struct WhatsAppBridge {
     status_tx: Arc<watch::Sender<ConnectionStatus>>,
     status_rx: watch::Receiver<ConnectionStatus>,
+    client: Arc<tokio::sync::Mutex<Option<Arc<Client>>>>,
 }
 
 impl WhatsAppBridge {
@@ -26,6 +27,7 @@ impl WhatsAppBridge {
         Self {
             status_tx: Arc::new(tx),
             status_rx: rx,
+            client: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -37,11 +39,33 @@ impl WhatsAppBridge {
         self.status_rx.clone()
     }
 
+    /// Explicitly triggers graceful shutdown of the underlying WhatsApp client (if connected).
+    pub async fn shutdown(&self) {
+        let client = self.client.lock().await.take();
+        if let Some(client) = client {
+            info!("Explicit WhatsAppBridge shutdown requested");
+            let _ = client.shutdown().await;
+        }
+        let _ = self.status_tx.send(ConnectionStatus::Disconnected);
+    }
+
     /// Starts the background `whatsapp-rust` bot loop using a persistent SQLite session file.
-    pub fn spawn(&self, session_db_path: PathBuf, storage: Storage) {
+    /// Exits cleanly when `shutdown_rx` receives `true`.
+    pub fn spawn(
+        &self,
+        session_db_path: PathBuf,
+        storage: Storage,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
         let status_tx = Arc::clone(&self.status_tx);
+        let client_slot = Arc::clone(&self.client);
 
         tokio::spawn(async move {
+            if *shutdown_rx.borrow() {
+                let _ = status_tx.send(ConnectionStatus::Disconnected);
+                return;
+            }
+
             let _ = status_tx.send(ConnectionStatus::Connecting);
             let db_str = session_db_path.to_string_lossy().to_string();
 
@@ -55,6 +79,11 @@ impl WhatsAppBridge {
                     return;
                 }
             };
+
+            if *shutdown_rx.borrow() {
+                let _ = status_tx.send(ConnectionStatus::Disconnected);
+                return;
+            }
 
             let qr_tx = Arc::clone(&status_tx);
             let conn_tx = Arc::clone(&status_tx);
@@ -164,9 +193,31 @@ impl WhatsAppBridge {
                 .build()
                 .await;
 
+            if *shutdown_rx.borrow() {
+                let _ = status_tx.send(ConnectionStatus::Disconnected);
+                return;
+            }
+
             match bot_res {
                 Ok(bot) => {
+                    let client = bot.client();
+                    *client_slot.lock().await = Some(client.clone());
+
+                    let mut wait_shutdown = shutdown_rx.clone();
+                    let shutdown_client = client.clone();
+                    let shutdown_monitor = tokio::spawn(async move {
+                        while !*wait_shutdown.borrow() {
+                            if wait_shutdown.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                        info!("WhatsApp bridge received shutdown signal; stopping client");
+                        let _ = shutdown_client.shutdown().await;
+                    });
+
                     let reason = bot.run().await;
+                    shutdown_monitor.abort();
+                    *client_slot.lock().await = None;
                     info!("WhatsApp bot exited: {reason:?}");
                     let _ = status_tx.send(ConnectionStatus::Disconnected);
                 }
@@ -177,7 +228,7 @@ impl WhatsAppBridge {
                     });
                 }
             }
-        });
+        })
     }
 }
 
@@ -332,5 +383,28 @@ mod tests {
         assert!(is_poll);
         assert_eq!(question, "¿Qué día?");
         assert_eq!(options, vec!["Sábado".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn bridge_exits_immediately_if_already_shutdown() -> Result<()> {
+        let storage = Storage::open_in_memory()?;
+        let bridge = WhatsAppBridge::new();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(true);
+        let temp_dir = tempfile::tempdir()?;
+        let db_path = temp_dir.path().join("wa_session.db");
+
+        let handle = bridge.spawn(db_path, storage, shutdown_rx);
+        let res = tokio::time::timeout(std::time::Duration::from_millis(500), handle).await;
+        assert!(res.is_ok(), "bridge spawn did not terminate immediately");
+        assert!(res.unwrap().is_ok(), "bridge spawn task joined with error");
+        assert_eq!(bridge.status(), ConnectionStatus::Disconnected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bridge_shutdown_hook_when_no_active_client() {
+        let bridge = WhatsAppBridge::new();
+        bridge.shutdown().await;
+        assert_eq!(bridge.status(), ConnectionStatus::Disconnected);
     }
 }
