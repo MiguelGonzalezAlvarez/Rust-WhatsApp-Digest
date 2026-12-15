@@ -3728,6 +3728,7 @@ dependencies = [
  "open",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tower",
  "tracing",

@@ -28,6 +28,7 @@ whatsapp-digest-core = { path = "../core" }
 [dev-dependencies]
 async-trait.workspace = true
 http-body-util = "0.1"
+tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

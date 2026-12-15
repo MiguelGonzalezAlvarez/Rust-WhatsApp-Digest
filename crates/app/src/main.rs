@@ -9,7 +9,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use clap::Parser;
 use tokio::sync::watch;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use whatsapp_digest_core::{DigestPipeline, MultiNotifier, SmartAnalyzer, Storage, WhatsAppBridge};
 
@@ -119,9 +119,9 @@ fn main() -> Result<()> {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let (status_rx, server_handle) = rt.block_on(async {
+    let (status_rx, server_handle, scheduler_handle, bridge_handle) = rt.block_on(async {
         let bridge = WhatsAppBridge::new();
-        bridge.spawn(wa_session_db, storage.clone());
+        let bridge_handle = bridge.spawn(wa_session_db, storage.clone(), shutdown_rx.clone());
         let status_rx = bridge.subscribe_status();
 
         let pipeline = DigestPipeline::new(
@@ -129,7 +129,7 @@ fn main() -> Result<()> {
             Arc::new(SmartAnalyzer::new()),
             Arc::new(MultiNotifier::new()),
         );
-        pipeline.spawn_scheduler();
+        let scheduler_handle = pipeline.spawn_scheduler(shutdown_rx.clone());
 
         let router = server::build_router(server::AppState {
             storage,
@@ -143,12 +143,10 @@ fn main() -> Result<()> {
         let mut server_shutdown_rx = shutdown_rx.clone();
         let server_exit_tx = shutdown_tx.clone();
 
-        let ctrl_c_tx = shutdown_tx.clone();
+        let signal_tx = shutdown_tx.clone();
         tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                info!("Shutdown signal received");
-                let _ = ctrl_c_tx.send(true);
-            }
+            wait_for_shutdown_signal().await;
+            let _ = signal_tx.send(true);
         });
 
         let server_handle = tokio::spawn(async move {
@@ -168,7 +166,7 @@ fn main() -> Result<()> {
             res
         });
 
-        Ok::<_, anyhow::Error>((status_rx, server_handle))
+        Ok::<_, anyhow::Error>((status_rx, server_handle, scheduler_handle, bridge_handle))
     })?;
 
     info!("Rust-WhatsApp-Digest listening on http://{addr}");
@@ -179,14 +177,86 @@ fn main() -> Result<()> {
     }
 
     if !cli.server && !cli.no_tray {
-        tray::run_tray_loop(browser_url, status_rx, shutdown_rx, shutdown_tx);
+        tray::run_tray_loop(
+            browser_url,
+            status_rx,
+            shutdown_rx.clone(),
+            shutdown_tx.clone(),
+        );
     }
 
     rt.block_on(async {
-        if let Err(err) = server_handle.await {
-            error!("Server task join error: {err}");
+        info!("Waiting for background tasks to shut down gracefully...");
+        let shutdown_future = async {
+            match server_handle.await {
+                Ok(Ok(())) => info!("HTTP server shut down cleanly"),
+                Ok(Err(err)) => error!("HTTP server exited with error: {err:#}"),
+                Err(join_err) => error!("HTTP server task join error: {join_err:#}"),
+            }
+
+            match scheduler_handle.await {
+                Ok(()) => info!("Scheduler task shut down cleanly"),
+                Err(join_err) => error!("Scheduler task join error: {join_err:#}"),
+            }
+
+            match bridge_handle.await {
+                Ok(()) => info!("WhatsApp bridge task shut down cleanly"),
+                Err(join_err) => error!("WhatsApp bridge task join error: {join_err:#}"),
+            }
+        };
+
+        const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+        if tokio::time::timeout(SHUTDOWN_TIMEOUT, shutdown_future)
+            .await
+            .is_err()
+        {
+            warn!("Shutdown timed out after {SHUTDOWN_TIMEOUT:?}; forcing exit");
+        } else {
+            info!("All background tasks shut down cleanly");
         }
     });
 
     Ok(())
+}
+
+/// Waits for a process termination signal (SIGINT or Unix SIGTERM) to initiate graceful shutdown.
+pub async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = match signal(SignalKind::terminate()) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                warn!("Failed to install SIGTERM signal handler: {err:#}");
+                None
+            }
+        };
+
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                match res {
+                    Ok(()) => info!("SIGINT received; initiating graceful shutdown"),
+                    Err(err) => error!("Error waiting for SIGINT: {err:#}"),
+                }
+            }
+            _ = async {
+                if let Some(ref mut sigterm) = sigterm {
+                    sigterm.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                info!("SIGTERM received; initiating graceful shutdown");
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            error!("Error waiting for ctrl_c signal: {err:#}");
+        } else {
+            info!("Ctrl+C received; initiating graceful shutdown");
+        }
+    }
 }
