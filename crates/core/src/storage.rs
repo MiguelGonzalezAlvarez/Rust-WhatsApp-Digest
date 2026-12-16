@@ -319,7 +319,12 @@ impl Storage {
         let mut stmt = conn.prepare(
             "SELECT id, group_jid, group_name, sender, text, is_poll, poll_options_json, timestamp
              FROM messages
-             WHERE LOWER(group_name) = ?1 AND timestamp >= ?2
+             WHERE (
+                 LOWER(group_name) = ?1
+                 OR LOWER(group_jid) = ?1
+                 OR group_jid IN (SELECT jid FROM known_groups WHERE LOWER(name) = ?1)
+                 OR LOWER(group_name) IN (SELECT LOWER(name) FROM known_groups WHERE LOWER(jid) = ?1)
+             ) AND timestamp >= ?2
              ORDER BY timestamp ASC",
         )?;
         let rows = stmt.query_map(params![target, since.to_rfc3339()], |row| {
@@ -344,12 +349,17 @@ impl Storage {
             .map_err(Into::into)
     }
 
-    /// Checks whether a group name matches any enabled watch rule (case-insensitive).
-    pub fn is_group_watched(&self, group_name: &str) -> Result<bool> {
+    /// Checks whether a group name or JID matches any enabled watch rule (case-insensitive).
+    pub fn is_group_watched(&self, group_name_or_jid: &str) -> Result<bool> {
         let conn = self.lock_conn()?;
-        let target = group_name.trim().to_lowercase();
+        let target = group_name_or_jid.trim().to_lowercase();
         let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM watch_rules WHERE enabled = 1 AND LOWER(group_name) = ?1",
+            "SELECT COUNT(*) FROM watch_rules
+             WHERE enabled = 1 AND (
+                 LOWER(group_name) = ?1
+                 OR LOWER(group_name) IN (SELECT LOWER(name) FROM known_groups WHERE jid = ?1)
+                 OR LOWER(group_name) IN (SELECT LOWER(jid) FROM known_groups WHERE LOWER(name) = ?1)
+             )",
             params![target],
             |row| row.get(0),
         )?;
@@ -781,6 +791,53 @@ mod tests {
             r#"{"group_name":"Muros","tracking_description":"Cenas y encuestas"}"#,
         )?;
         assert_eq!(parsed.recipient_email, "");
+        Ok(())
+    }
+
+    #[test]
+    fn startup_race_preserves_messages_and_matches_bidirectionally() -> Result<()> {
+        let store = Storage::open_in_memory()?;
+        store.add_rule(NewWatchRule {
+            group_name: "Padel Viernes".into(),
+            recipient_email: "test@example.com".into(),
+            tracking_description: "Partidos de padel".into(),
+            digest_hour: 20,
+            digest_minute: 0,
+        })?;
+
+        let jid = "1203630123456789@g.us";
+
+        // Before known_groups is populated: matching by JID is false unless known
+        assert!(!store.is_group_watched(jid)?);
+
+        // Populate known_groups (as on_connected or on-demand fetch does)
+        store.upsert_known_group(jid, "Padel Viernes")?;
+
+        // Now is_group_watched works bidirectionally with name and JID
+        assert!(store.is_group_watched("Padel Viernes")?);
+        assert!(store.is_group_watched("padel viernes")?);
+        assert!(store.is_group_watched(jid)?);
+        assert!(!store.is_group_watched("Unrelated Group")?);
+
+        // Message arrived with group_name set to JID (pre-resolution startup race)
+        store.store_message(&StoredMessage {
+            id: "msg-race-1".into(),
+            group_jid: jid.into(),
+            group_name: jid.into(),
+            sender: "Marcos".into(),
+            text: "¿Quién juega el viernes?".into(),
+            is_poll: false,
+            poll_options: vec![],
+            timestamp: Utc::now(),
+        })?;
+
+        // Message query by human-friendly group name still retrieves the message
+        let msgs = store
+            .messages_for_group_since("Padel Viernes", Utc::now() - chrono::Duration::hours(1))?;
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].id, "msg-race-1");
+        assert_eq!(msgs[0].text, "¿Quién juega el viernes?");
+
         Ok(())
     }
 }
