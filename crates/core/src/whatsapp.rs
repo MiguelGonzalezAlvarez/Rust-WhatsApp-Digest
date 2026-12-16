@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::Result;
 use chrono::Utc;
@@ -19,15 +21,31 @@ pub struct WhatsAppBridge {
     status_tx: Arc<watch::Sender<ConnectionStatus>>,
     status_rx: watch::Receiver<ConnectionStatus>,
     client: Arc<tokio::sync::Mutex<Option<Arc<Client>>>>,
+    shutdown_tx: Arc<watch::Sender<bool>>,
+    shutdown_rx: watch::Receiver<bool>,
+    initial_backoff: Duration,
+    max_backoff: Duration,
 }
 
 impl WhatsAppBridge {
+    pub const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_secs(5);
+    pub const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(60);
+
     pub fn new() -> Self {
-        let (tx, rx) = watch::channel(ConnectionStatus::Disconnected);
+        Self::with_backoff(Self::DEFAULT_INITIAL_BACKOFF, Self::DEFAULT_MAX_BACKOFF)
+    }
+
+    pub fn with_backoff(initial_backoff: Duration, max_backoff: Duration) -> Self {
+        let (status_tx, status_rx) = watch::channel(ConnectionStatus::Disconnected);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         Self {
-            status_tx: Arc::new(tx),
-            status_rx: rx,
+            status_tx: Arc::new(status_tx),
+            status_rx,
             client: Arc::new(tokio::sync::Mutex::new(None)),
+            shutdown_tx: Arc::new(shutdown_tx),
+            shutdown_rx,
+            initial_backoff,
+            max_backoff,
         }
     }
 
@@ -39,8 +57,10 @@ impl WhatsAppBridge {
         self.status_rx.clone()
     }
 
-    /// Explicitly triggers graceful shutdown of the underlying WhatsApp client (if connected).
+    /// Explicitly triggers graceful shutdown of the underlying WhatsApp client (if connected)
+    /// and signals the background reconnect loop to terminate.
     pub async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
         let client = self.client.lock().await.take();
         if let Some(client) = client {
             info!("Explicit WhatsAppBridge shutdown requested");
@@ -50,186 +70,340 @@ impl WhatsAppBridge {
     }
 
     /// Starts the background `whatsapp-rust` bot loop using a persistent SQLite session file.
-    /// Exits cleanly when `shutdown_rx` receives `true`.
+    /// Reconnects with bounded exponential backoff on transient failures.
+    /// Exits cleanly when `shutdown_rx` receives `true`, when `shutdown()` is called,
+    /// or when explicit logout/unpairing occurs.
     pub fn spawn(
         &self,
         session_db_path: PathBuf,
         storage: Storage,
-        shutdown_rx: watch::Receiver<bool>,
+        mut shutdown_rx: watch::Receiver<bool>,
     ) -> tokio::task::JoinHandle<()> {
         let status_tx = Arc::clone(&self.status_tx);
         let client_slot = Arc::clone(&self.client);
+        let mut internal_shutdown_rx = self.shutdown_rx.clone();
+        let initial_backoff = self.initial_backoff;
+        let max_backoff = self.max_backoff;
 
         tokio::spawn(async move {
-            if *shutdown_rx.borrow() {
-                let _ = status_tx.send(ConnectionStatus::Disconnected);
-                return;
-            }
+            let logged_out = Arc::new(AtomicBool::new(false));
+            let backoff_reset = Arc::new(AtomicBool::new(false));
+            let mut current_backoff = initial_backoff;
 
-            let _ = status_tx.send(ConnectionStatus::Connecting);
-            let db_str = session_db_path.to_string_lossy().to_string();
-
-            let backend = match SqliteStore::open(&db_str).await {
-                Ok(b) => b,
-                Err(err) => {
-                    error!("failed to open WhatsApp session store: {err:#}");
-                    let _ = status_tx.send(ConnectionStatus::Error {
-                        message: format!("Error abriendo sesión WhatsApp: {err}"),
-                    });
-                    return;
+            loop {
+                if *shutdown_rx.borrow() || *internal_shutdown_rx.borrow() {
+                    let _ = status_tx.send(ConnectionStatus::Disconnected);
+                    break;
                 }
-            };
+                if logged_out.load(Ordering::SeqCst) {
+                    let _ = status_tx.send(ConnectionStatus::Disconnected);
+                    break;
+                }
 
-            if *shutdown_rx.borrow() {
-                let _ = status_tx.send(ConnectionStatus::Disconnected);
-                return;
-            }
+                let _ = status_tx.send(ConnectionStatus::Connecting);
+                let db_str = session_db_path.to_string_lossy().to_string();
 
-            let qr_tx = Arc::clone(&status_tx);
-            let conn_tx = Arc::clone(&status_tx);
-            let conn_storage = storage.clone();
-            let logout_tx = Arc::clone(&status_tx);
-            let msg_storage = storage.clone();
-
-            let bot_res = Bot::builder()
-                .with_backend(backend)
-                .on_qr_code(move |code, _timeout| {
-                    let tx = Arc::clone(&qr_tx);
-                    async move {
-                        match render_qr_svg(&code) {
-                            Ok(qr_svg) => {
-                                info!("WhatsApp QR generated; waiting for scan");
-                                let _ = tx.send(ConnectionStatus::AwaitingQr { qr_svg });
-                            }
-                            Err(err) => {
-                                error!("failed to render QR SVG: {err:#}");
-                            }
+                let backend = match SqliteStore::open(&db_str).await {
+                    Ok(b) => b,
+                    Err(err) => {
+                        error!("failed to open WhatsApp session store: {err:#}");
+                        let _ = status_tx.send(ConnectionStatus::Error {
+                            message: format!("Error abriendo sesión WhatsApp: {err}"),
+                        });
+                        if wait_for_backoff_or_shutdown(
+                            current_backoff,
+                            &mut shutdown_rx,
+                            &mut internal_shutdown_rx,
+                        )
+                        .await
+                        {
+                            let _ = status_tx.send(ConnectionStatus::Disconnected);
+                            break;
                         }
+                        current_backoff = (current_backoff * 2).min(max_backoff);
+                        continue;
                     }
-                })
-                .on_connected(move |client| {
-                    let tx = Arc::clone(&conn_tx);
-                    let store = conn_storage.clone();
-                    async move {
-                        info!("WhatsApp connected; syncing participating groups");
-                        let mut count = 0usize;
-                        match client.groups().list_participating().await {
-                            Ok(groups) => {
-                                for group in groups {
-                                    let jid = group.id.to_string();
-                                    if let Some(subject) = group.subject.as_deref()
-                                        && !subject.is_empty()
-                                        && let Err(e) = store.upsert_known_group(&jid, subject)
-                                    {
-                                        warn!("failed to upsert group {jid}: {e:#}");
-                                    }
-                                    count += 1;
+                };
+
+                if *shutdown_rx.borrow() || *internal_shutdown_rx.borrow() {
+                    let _ = status_tx.send(ConnectionStatus::Disconnected);
+                    break;
+                }
+
+                let qr_tx = Arc::clone(&status_tx);
+                let conn_tx = Arc::clone(&status_tx);
+                let conn_storage = storage.clone();
+                let logout_tx = Arc::clone(&status_tx);
+                let logout_flag = Arc::clone(&logged_out);
+                let msg_storage = storage.clone();
+                let conn_backoff_reset = Arc::clone(&backoff_reset);
+
+                let bot_res = Bot::builder()
+                    .with_backend(backend)
+                    .on_qr_code(move |code, _timeout| {
+                        let tx = Arc::clone(&qr_tx);
+                        async move {
+                            match render_qr_svg(&code) {
+                                Ok(qr_svg) => {
+                                    info!("WhatsApp QR generated; waiting for scan");
+                                    let _ = tx.send(ConnectionStatus::AwaitingQr { qr_svg });
+                                }
+                                Err(err) => {
+                                    error!("failed to render QR SVG: {err:#}");
                                 }
                             }
-                            Err(err) => {
-                                warn!("could not list WhatsApp groups on connect: {err:#}");
+                        }
+                    })
+                    .on_connected(move |client| {
+                        let tx = Arc::clone(&conn_tx);
+                        let store = conn_storage.clone();
+                        let reset = Arc::clone(&conn_backoff_reset);
+                        async move {
+                            info!("WhatsApp connected; syncing participating groups");
+                            reset.store(true, Ordering::SeqCst);
+                            let mut count = 0usize;
+                            match client.groups().list_participating().await {
+                                Ok(groups) => {
+                                    for group in groups {
+                                        let jid = group.id.to_string();
+                                        if let Some(subject) = group.subject.as_deref()
+                                            && !subject.is_empty()
+                                            && let Err(e) = store.upsert_known_group(&jid, subject)
+                                        {
+                                            warn!("failed to upsert group {jid}: {e:#}");
+                                        }
+                                        count += 1;
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!("could not list WhatsApp groups on connect: {err:#}");
+                                }
+                            }
+                            let _ = tx.send(ConnectionStatus::Connected {
+                                groups_count: count,
+                            });
+                        }
+                    })
+                    .on_logged_out(move |_info| {
+                        let tx = Arc::clone(&logout_tx);
+                        let flag = Arc::clone(&logout_flag);
+                        async move {
+                            warn!("WhatsApp session logged out");
+                            flag.store(true, Ordering::SeqCst);
+                            let _ = tx.send(ConnectionStatus::Disconnected);
+                        }
+                    })
+                    .on_message(move |ctx| {
+                        let store = msg_storage.clone();
+                        async move {
+                            let chat_jid = ctx.info.source.chat.to_string();
+                            if !chat_jid.ends_with("@g.us") {
+                                // Ignore direct 1-to-1 chats; we only track groups
+                                return;
+                            }
+
+                            let mut group_name = store
+                                .resolve_group_name(&chat_jid)
+                                .ok()
+                                .flatten();
+
+                            // Prevent silent message drops on startup or unknown group JID:
+                            if group_name.is_none() {
+                                info!("Resolving unknown group JID on demand: {chat_jid}");
+                                match ctx.client.groups().fetch_metadata(&ctx.info.source.chat).await {
+                                    Ok(meta) => {
+                                        if let Some(subj) = meta.subject.as_deref()
+                                            && !subj.trim().is_empty()
+                                        {
+                                            if let Err(e) = store.upsert_known_group(&chat_jid, subj) {
+                                                warn!("failed to upsert on-demand resolved group {chat_jid}: {e:#}");
+                                            }
+                                            group_name = Some(subj.to_string());
+                                        }
+                                    }
+                                    Err(err) => {
+                                        warn!("could not fetch metadata for group {chat_jid}: {err:#}");
+                                        if let Ok(groups) = ctx.client.groups().list_participating().await {
+                                            for g in groups {
+                                                let jid = g.id.to_string();
+                                                if let Some(subj) = g.subject.as_deref()
+                                                    && !subj.trim().is_empty()
+                                                {
+                                                    let _ = store.upsert_known_group(&jid, subj);
+                                                    if jid == chat_jid {
+                                                        group_name = Some(subj.to_string());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            let group_name = group_name.unwrap_or_else(|| chat_jid.clone());
+
+                            // Privacy & efficiency: only store messages for watched groups
+                            match store.is_group_watched(&group_name) {
+                                Ok(true) => {}
+                                _ => return,
+                            }
+
+                            let sender = if !ctx.info.push_name.is_empty() {
+                                ctx.info.push_name.to_string()
+                            } else {
+                                ctx.info.source.sender.to_string()
+                            };
+
+                            let (text, is_poll, poll_options) = extract_message_payload(&ctx.message);
+                            if text.trim().is_empty() && !is_poll {
+                                return;
+                            }
+
+                            let record = StoredMessage {
+                                id: ctx.info.id.to_string(),
+                                group_jid: chat_jid,
+                                group_name,
+                                sender,
+                                text,
+                                is_poll,
+                                poll_options,
+                                timestamp: Utc::now(),
+                            };
+
+                            if let Err(err) = store.store_message(&record) {
+                                warn!("failed to persist incoming group message: {err:#}");
                             }
                         }
-                        let _ = tx.send(ConnectionStatus::Connected {
-                            groups_count: count,
-                        });
-                    }
-                })
-                .on_logged_out(move |_info| {
-                    let tx = Arc::clone(&logout_tx);
-                    async move {
-                        warn!("WhatsApp session logged out");
-                        let _ = tx.send(ConnectionStatus::Disconnected);
-                    }
-                })
-                .on_message(move |ctx| {
-                    let store = msg_storage.clone();
-                    async move {
-                        let chat_jid = ctx.info.source.chat.to_string();
-                        if !chat_jid.ends_with("@g.us") {
-                            // Ignore direct 1-to-1 chats; we only track groups
-                            return;
-                        }
+                    })
+                    .build()
+                    .await;
 
-                        let group_name = store
-                            .resolve_group_name(&chat_jid)
-                            .ok()
-                            .flatten()
-                            .unwrap_or_else(|| chat_jid.clone());
-
-                        // Privacy & efficiency: only store messages for watched groups
-                        match store.is_group_watched(&group_name) {
-                            Ok(true) => {}
-                            _ => return,
-                        }
-
-                        let sender = if !ctx.info.push_name.is_empty() {
-                            ctx.info.push_name.to_string()
-                        } else {
-                            ctx.info.source.sender.to_string()
-                        };
-
-                        let (text, is_poll, poll_options) = extract_message_payload(&ctx.message);
-                        if text.trim().is_empty() && !is_poll {
-                            return;
-                        }
-
-                        let record = StoredMessage {
-                            id: ctx.info.id.to_string(),
-                            group_jid: chat_jid,
-                            group_name,
-                            sender,
-                            text,
-                            is_poll,
-                            poll_options,
-                            timestamp: Utc::now(),
-                        };
-
-                        if let Err(err) = store.store_message(&record) {
-                            warn!("failed to persist incoming group message: {err:#}");
-                        }
-                    }
-                })
-                .build()
-                .await;
-
-            if *shutdown_rx.borrow() {
-                let _ = status_tx.send(ConnectionStatus::Disconnected);
-                return;
-            }
-
-            match bot_res {
-                Ok(bot) => {
-                    let client = bot.client();
-                    *client_slot.lock().await = Some(client.clone());
-
-                    let mut wait_shutdown = shutdown_rx.clone();
-                    let shutdown_client = client.clone();
-                    let shutdown_monitor = tokio::spawn(async move {
-                        while !*wait_shutdown.borrow() {
-                            if wait_shutdown.changed().await.is_err() {
-                                break;
-                            }
-                        }
-                        info!("WhatsApp bridge received shutdown signal; stopping client");
-                        let _ = shutdown_client.shutdown().await;
-                    });
-
-                    let reason = bot.run().await;
-                    shutdown_monitor.abort();
-                    *client_slot.lock().await = None;
-                    info!("WhatsApp bot exited: {reason:?}");
+                if *shutdown_rx.borrow() || *internal_shutdown_rx.borrow() {
                     let _ = status_tx.send(ConnectionStatus::Disconnected);
+                    break;
                 }
-                Err(err) => {
-                    error!("failed to build WhatsApp bot: {err:#}");
-                    let _ = status_tx.send(ConnectionStatus::Error {
-                        message: format!("No se pudo iniciar cliente WhatsApp: {err}"),
-                    });
+
+                match bot_res {
+                    Ok(bot) => {
+                        let client = bot.client();
+                        *client_slot.lock().await = Some(client.clone());
+
+                        let mut wait_ext_shutdown = shutdown_rx.clone();
+                        let mut wait_int_shutdown = internal_shutdown_rx.clone();
+                        let shutdown_client = client.clone();
+                        let shutdown_monitor = tokio::spawn(async move {
+                            tokio::select! {
+                                _ = wait_for_shutdown_flag(&mut wait_ext_shutdown) => {}
+                                _ = wait_for_shutdown_flag(&mut wait_int_shutdown) => {}
+                            }
+                            info!("WhatsApp bridge received shutdown signal; stopping client");
+                            let _ = shutdown_client.shutdown().await;
+                        });
+
+                        let reason = bot.run().await;
+                        shutdown_monitor.abort();
+                        *client_slot.lock().await = None;
+                        info!("WhatsApp bot exited: {reason:?}");
+
+                        if backoff_reset.swap(false, Ordering::SeqCst) {
+                            current_backoff = initial_backoff;
+                        }
+
+                        if *shutdown_rx.borrow()
+                            || *internal_shutdown_rx.borrow()
+                            || matches!(reason, RunCompletionReason::ShutdownRequested)
+                        {
+                            let _ = status_tx.send(ConnectionStatus::Disconnected);
+                            break;
+                        }
+
+                        if logged_out.load(Ordering::SeqCst) || is_terminal_logout(&reason) {
+                            warn!(
+                                "WhatsApp session explicitly logged out or unlinked; stopping reconnect loop"
+                            );
+                            let _ = status_tx.send(ConnectionStatus::Disconnected);
+                            break;
+                        }
+
+                        let _ = status_tx.send(ConnectionStatus::Disconnected);
+                        warn!(
+                            "WhatsApp connection lost; waiting {}s before reconnect attempt",
+                            current_backoff.as_secs()
+                        );
+
+                        if wait_for_backoff_or_shutdown(
+                            current_backoff,
+                            &mut shutdown_rx,
+                            &mut internal_shutdown_rx,
+                        )
+                        .await
+                        {
+                            let _ = status_tx.send(ConnectionStatus::Disconnected);
+                            break;
+                        }
+
+                        current_backoff = (current_backoff * 2).min(max_backoff);
+                    }
+                    Err(err) => {
+                        error!("failed to build WhatsApp bot: {err:#}");
+                        let _ = status_tx.send(ConnectionStatus::Error {
+                            message: format!("No se pudo iniciar cliente WhatsApp: {err}"),
+                        });
+
+                        if wait_for_backoff_or_shutdown(
+                            current_backoff,
+                            &mut shutdown_rx,
+                            &mut internal_shutdown_rx,
+                        )
+                        .await
+                        {
+                            let _ = status_tx.send(ConnectionStatus::Disconnected);
+                            break;
+                        }
+
+                        current_backoff = (current_backoff * 2).min(max_backoff);
+                    }
                 }
             }
         })
     }
+}
+
+async fn wait_for_shutdown_flag(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn wait_for_backoff_or_shutdown(
+    backoff: Duration,
+    ext_rx: &mut watch::Receiver<bool>,
+    int_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    if *ext_rx.borrow() || *int_rx.borrow() {
+        return true;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(backoff) => false,
+        _ = ext_rx.changed() => *ext_rx.borrow(),
+        _ = int_rx.changed() => *int_rx.borrow(),
+    }
+}
+
+/// Identifies whether a bot completion reason indicates an explicit unpairing/logout.
+pub fn is_terminal_logout(reason: &RunCompletionReason) -> bool {
+    matches!(
+        reason,
+        RunCompletionReason::AutoReconnectDisabled {
+            protocol_error: Some(
+                ProtocolTerminalReason::Conflict(ConflictKind::DeviceRemoved)
+                    | ProtocolTerminalReason::InvalidPrimaryIdentity,
+            ),
+            ..
+        }
+    )
 }
 
 impl Default for WhatsAppBridge {
@@ -406,5 +580,98 @@ mod tests {
         let bridge = WhatsAppBridge::new();
         bridge.shutdown().await;
         assert_eq!(bridge.status(), ConnectionStatus::Disconnected);
+    }
+
+    #[test]
+    fn terminal_logout_detection_identifies_unlinking() {
+        let reason_removed = RunCompletionReason::AutoReconnectDisabled {
+            connection: None,
+            connect_error: None,
+            protocol_error: Some(ProtocolTerminalReason::Conflict(
+                ConflictKind::DeviceRemoved,
+            )),
+        };
+        assert!(is_terminal_logout(&reason_removed));
+
+        let reason_identity = RunCompletionReason::AutoReconnectDisabled {
+            connection: None,
+            connect_error: None,
+            protocol_error: Some(ProtocolTerminalReason::InvalidPrimaryIdentity),
+        };
+        assert!(is_terminal_logout(&reason_identity));
+
+        let reason_replaced = RunCompletionReason::AutoReconnectDisabled {
+            connection: None,
+            connect_error: None,
+            protocol_error: Some(ProtocolTerminalReason::Conflict(ConflictKind::Replaced)),
+        };
+        assert!(!is_terminal_logout(&reason_replaced));
+
+        let reason_stream_err = RunCompletionReason::AutoReconnectDisabled {
+            connection: None,
+            connect_error: None,
+            protocol_error: Some(ProtocolTerminalReason::StreamErrorCode(515)),
+        };
+        assert!(!is_terminal_logout(&reason_stream_err));
+
+        let reason_stopped = RunCompletionReason::Stopped;
+        assert!(!is_terminal_logout(&reason_stopped));
+
+        let reason_shutdown = RunCompletionReason::ShutdownRequested;
+        assert!(!is_terminal_logout(&reason_shutdown));
+    }
+
+    #[tokio::test]
+    async fn bridge_reconnect_loop_terminates_on_bridge_shutdown() -> Result<()> {
+        let storage = Storage::open_in_memory()?;
+        let bridge =
+            WhatsAppBridge::with_backoff(Duration::from_millis(10), Duration::from_millis(50));
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let temp_dir = tempfile::tempdir()?;
+        let db_path = temp_dir.path().join("wa_session.db");
+
+        let handle = bridge.spawn(db_path, storage, shutdown_rx);
+
+        // Allow loop to start and attempt connection/backoff
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Explicit bridge shutdown should terminate loop immediately
+        bridge.shutdown().await;
+
+        let res = tokio::time::timeout(Duration::from_millis(500), handle).await;
+        assert!(
+            res.is_ok(),
+            "bridge spawn did not terminate promptly on bridge.shutdown()"
+        );
+        assert!(res.unwrap().is_ok(), "bridge spawn task joined with error");
+        assert_eq!(bridge.status(), ConnectionStatus::Disconnected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bridge_reconnect_loop_terminates_on_external_shutdown_signal() -> Result<()> {
+        let storage = Storage::open_in_memory()?;
+        let bridge =
+            WhatsAppBridge::with_backoff(Duration::from_millis(10), Duration::from_millis(50));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let temp_dir = tempfile::tempdir()?;
+        let db_path = temp_dir.path().join("wa_session.db");
+
+        let handle = bridge.spawn(db_path, storage, shutdown_rx);
+
+        // Allow loop to start
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Signal external shutdown
+        let _ = shutdown_tx.send(true);
+
+        let res = tokio::time::timeout(Duration::from_millis(500), handle).await;
+        assert!(
+            res.is_ok(),
+            "bridge spawn did not terminate promptly on shutdown signal"
+        );
+        assert!(res.unwrap().is_ok(), "bridge spawn task joined with error");
+        assert_eq!(bridge.status(), ConnectionStatus::Disconnected);
+        Ok(())
     }
 }
