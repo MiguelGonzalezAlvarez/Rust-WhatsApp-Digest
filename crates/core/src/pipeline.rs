@@ -34,7 +34,7 @@ pub struct RuleRetryState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScheduledRuleStatus {
-    Executed(DigestRunResult),
+    Executed(Box<DigestRunResult>),
     AlreadyRunToday,
     NotDueYet {
         due_hour: u8,
@@ -76,25 +76,30 @@ pub fn calculate_retry_delay(attempt: u32) -> Duration {
 
 pub fn is_permanent_error(err: &anyhow::Error) -> bool {
     for cause in err.chain() {
-        if let Some(req_err) = cause.downcast_ref::<reqwest::Error>() {
-            if let Some(status) = req_err.status() {
-                let code = status.as_u16();
-                if code == 400 || code == 401 || code == 403 || code == 404 || code == 422 {
-                    return true;
-                }
+        if let Some(req_err) = cause.downcast_ref::<reqwest::Error>()
+            && let Some(status) = req_err.status()
+        {
+            let code = status.as_u16();
+            if code == 400 || code == 401 || code == 403 || code == 404 || code == 422 {
+                return true;
             }
         }
     }
 
     let msg = err.to_string().to_lowercase();
-    if msg.contains("401")
+    msg.contains("400")
+        || msg.contains("401")
         || msg.contains("403")
+        || msg.contains("404")
+        || msg.contains("422")
         || msg.contains("unauthorized")
         || msg.contains("forbidden")
         || msg.contains("invalid recipient")
         || msg.contains("invalid email")
         || msg.contains("invalid smtp")
         || msg.contains("cannot be empty")
+        || msg.contains("not configured")
+        || msg.contains("credentials are not configured")
         || msg.contains("535")
         || msg.contains("authentication failed")
         || msg.contains("bad credentials")
@@ -103,11 +108,6 @@ pub fn is_permanent_error(err: &anyhow::Error) -> bool {
         || msg.contains("invalid topic")
         || msg.contains("topic contains forbidden characters")
         || msg.contains("does not send emails")
-    {
-        return true;
-    }
-
-    false
 }
 
 #[derive(Clone)]
@@ -406,7 +406,7 @@ impl DigestPipeline {
                     results.push(ScheduledRuleRunResult {
                         rule_id: rule.id.clone(),
                         group_name: rule.group_name.clone(),
-                        status: ScheduledRuleStatus::Executed(run_result),
+                        status: ScheduledRuleStatus::Executed(Box::new(run_result)),
                     });
                 }
                 Err(err) => {
@@ -521,7 +521,7 @@ mod tests {
 
     use super::*;
     use crate::analyzer::SmartAnalyzer;
-    use crate::models::{AppSettings, NewWatchRule, StoredMessage};
+    use crate::models::{AppSettings, NewWatchRule, NotificationChannel, StoredMessage};
     use crate::notifier::MultiNotifier;
 
     struct CountingNotifier {
@@ -912,7 +912,7 @@ mod tests {
         }
 
         let storage = Storage::open_in_memory()?;
-        let rule = storage.add_rule(NewWatchRule {
+        let _rule = storage.add_rule(NewWatchRule {
             group_name: "Amigos".into(),
             recipient_email: "test@example.com".into(),
             tracking_description: "Cena".into(),
@@ -921,7 +921,7 @@ mod tests {
         })?;
 
         // Add a poll so should_notify = true and send_digest is called
-        storage.save_message(&StoredMessage {
+        storage.store_message(&StoredMessage {
             id: "msg-poll-1".into(),
             group_jid: "amigos@g.us".into(),
             group_name: "Amigos".into(),
@@ -1078,7 +1078,7 @@ mod tests {
         }
 
         let storage = Storage::open_in_memory()?;
-        let rule = storage.add_rule(NewWatchRule {
+        let _rule = storage.add_rule(NewWatchRule {
             group_name: "Amigos".into(),
             recipient_email: "test@example.com".into(),
             tracking_description: "Cena".into(),
@@ -1086,7 +1086,7 @@ mod tests {
             digest_minute: 30,
         })?;
 
-        storage.save_message(&StoredMessage {
+        storage.store_message(&StoredMessage {
             id: "msg-poll-2".into(),
             group_jid: "amigos@g.us".into(),
             group_name: "Amigos".into(),
@@ -1180,7 +1180,7 @@ mod tests {
             digest_minute: 30,
         })?;
 
-        storage.save_message(&StoredMessage {
+        storage.store_message(&StoredMessage {
             id: "msg-poll-3".into(),
             group_jid: "amigos@g.us".into(),
             group_name: "Amigos".into(),
@@ -1258,6 +1258,18 @@ mod tests {
         )));
         assert!(is_permanent_error(&anyhow::anyhow!(
             "recipient email address cannot be empty"
+        )));
+        assert!(is_permanent_error(&anyhow::anyhow!(
+            "SMTP credentials are not configured in settings"
+        )));
+        assert!(is_permanent_error(&anyhow::anyhow!(
+            "ntfy server returned HTTP 400: Bad Request"
+        )));
+        assert!(is_permanent_error(&anyhow::anyhow!(
+            "ntfy server returned HTTP 404: Not Found"
+        )));
+        assert!(is_permanent_error(&anyhow::anyhow!(
+            "HTTP 422 Unprocessable Entity"
         )));
 
         // Transient errors

@@ -833,7 +833,7 @@ mod tests {
 
             async fn send_test_notification(
                 &self,
-                _recipient: &str,
+                _recipient_email: Option<&str>,
                 _settings: &AppSettings,
             ) -> Result<String> {
                 if self.should_fail_test.load(Ordering::SeqCst) {
