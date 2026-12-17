@@ -7,6 +7,8 @@ use lettre::message::{MultiPart, SinglePart, header::ContentType};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
+use tracing::warn;
+
 use crate::models::{AppSettings, DigestDecision, NotificationChannel, WatchRule};
 
 #[async_trait]
@@ -16,7 +18,7 @@ pub trait EmailNotifier: Send + Sync {
         rule: &WatchRule,
         decision: &DigestDecision,
         settings: &AppSettings,
-    ) -> Result<()>;
+    ) -> Result<Option<String>>;
 
     async fn send_test_email(&self, recipient: &str, settings: &AppSettings) -> Result<()>;
 
@@ -182,7 +184,7 @@ impl EmailNotifier for SmtpNotifier {
         rule: &WatchRule,
         decision: &DigestDecision,
         settings: &AppSettings,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let (from_addr, mailer) = Self::build_mailer(settings)?;
 
         let email = Message::builder()
@@ -211,7 +213,7 @@ impl EmailNotifier for SmtpNotifier {
             .send(email)
             .await
             .context("failed to send SMTP digest email")?;
-        Ok(())
+        Ok(None)
     }
 
     async fn send_test_email(&self, recipient: &str, settings: &AppSettings) -> Result<()> {
@@ -402,13 +404,14 @@ impl EmailNotifier for NtfyNotifier {
         rule: &WatchRule,
         decision: &DigestDecision,
         settings: &AppSettings,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let url = Self::build_topic_url(settings)?;
         let title = Self::format_title(rule, decision);
         let priority = Self::format_priority(decision);
         let tags = Self::format_tags(decision);
         let body = Self::format_body(rule, decision);
-        self.post_ntfy(&url, &title, priority, tags, body).await
+        self.post_ntfy(&url, &title, priority, tags, body).await?;
+        Ok(None)
     }
 
     async fn send_test_email(&self, _recipient: &str, _settings: &AppSettings) -> Result<()> {
@@ -469,18 +472,44 @@ impl EmailNotifier for MultiNotifier {
         rule: &WatchRule,
         decision: &DigestDecision,
         settings: &AppSettings,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         match settings.notification_channel {
             NotificationChannel::Ntfy => self.ntfy.send_digest(rule, decision, settings).await,
             NotificationChannel::Email => self.smtp.send_digest(rule, decision, settings).await,
             NotificationChannel::Both => {
-                let ntfy_res = self.ntfy.send_digest(rule, decision, settings).await;
-                let smtp_res = self.smtp.send_digest(rule, decision, settings).await;
+                let (ntfy_res, smtp_res) = tokio::join!(
+                    self.ntfy.send_digest(rule, decision, settings),
+                    self.smtp.send_digest(rule, decision, settings)
+                );
                 match (ntfy_res, smtp_res) {
-                    (Ok(()), Ok(())) => Ok(()),
-                    (Err(n), Err(s)) => bail!("ntfy error: {n:#}; email error: {s:#}"),
-                    (Err(n), Ok(())) => Err(n.context("ntfy delivery failed (email succeeded)")),
-                    (Ok(()), Err(s)) => Err(s.context("email delivery failed (ntfy succeeded)")),
+                    (Ok(n_warn), Ok(s_warn)) => {
+                        let combined = match (n_warn, s_warn) {
+                            (Some(n), Some(s)) => Some(format!("{n}; {s}")),
+                            (Some(n), None) => Some(n),
+                            (None, Some(s)) => Some(s),
+                            (None, None) => None,
+                        };
+                        Ok(combined)
+                    }
+                    (Err(n), Err(s)) => {
+                        bail!(
+                            "both notification channels failed: ntfy error: {n:#}; email error: {s:#}"
+                        )
+                    }
+                    (Ok(_), Err(s)) => {
+                        let warning = format!(
+                            "push notification delivered via ntfy, but email failed: {s:#}"
+                        );
+                        warn!("Partial delivery for rule '{}': {warning}", rule.group_name);
+                        Ok(Some(warning))
+                    }
+                    (Err(n), Ok(_)) => {
+                        let warning = format!(
+                            "email delivered, but push notification via ntfy failed: {n:#}"
+                        );
+                        warn!("Partial delivery for rule '{}': {warning}", rule.group_name);
+                        Ok(Some(warning))
+                    }
                 }
             }
         }
@@ -507,15 +536,22 @@ impl EmailNotifier for MultiNotifier {
                     .await
             }
             NotificationChannel::Both => {
-                let ntfy_msg = self
-                    .ntfy
-                    .send_test_notification(recipient_email, settings)
-                    .await?;
-                let smtp_msg = self
-                    .smtp
-                    .send_test_notification(recipient_email, settings)
-                    .await?;
-                Ok(format!("{ntfy_msg} + {smtp_msg}"))
+                let (ntfy_res, smtp_res) = tokio::join!(
+                    self.ntfy.send_test_notification(recipient_email, settings),
+                    self.smtp.send_test_notification(recipient_email, settings)
+                );
+                match (ntfy_res, smtp_res) {
+                    (Ok(ntfy_msg), Ok(smtp_msg)) => Ok(format!("{ntfy_msg} + {smtp_msg}")),
+                    (Err(n), Err(s)) => {
+                        bail!("ntfy error: {n:#}; email error: {s:#}")
+                    }
+                    (Ok(ntfy_msg), Err(s)) => Ok(format!(
+                        "{ntfy_msg} (Warning: email delivery failed: {s:#})"
+                    )),
+                    (Err(n), Ok(smtp_msg)) => Ok(format!(
+                        "{smtp_msg} (Warning: push notification failed: {n:#})"
+                    )),
+                }
             }
         }
     }
@@ -657,9 +693,9 @@ mod tests {
                 _rule: &WatchRule,
                 _decision: &DigestDecision,
                 _settings: &AppSettings,
-            ) -> Result<()> {
+            ) -> Result<Option<String>> {
                 self.digests.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                Ok(None)
             }
 
             async fn send_test_email(
@@ -758,6 +794,122 @@ mod tests {
         assert!(msg.contains("Email enviado a user@example.com"));
         assert_eq!(ntfy.tests.load(Ordering::SeqCst), 2);
         assert_eq!(smtp.tests.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multi_notifier_both_mode_partial_delivery_and_concurrent_execution() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ConfigurableNotifier {
+            should_fail_digest: AtomicBool,
+            should_fail_test: AtomicBool,
+        }
+
+        #[async_trait]
+        impl EmailNotifier for ConfigurableNotifier {
+            async fn send_digest(
+                &self,
+                _rule: &WatchRule,
+                _decision: &DigestDecision,
+                _settings: &AppSettings,
+            ) -> Result<Option<String>> {
+                if self.should_fail_digest.load(Ordering::SeqCst) {
+                    bail!("simulated channel digest outage");
+                }
+                Ok(None)
+            }
+
+            async fn send_test_email(
+                &self,
+                _recipient: &str,
+                _settings: &AppSettings,
+            ) -> Result<()> {
+                if self.should_fail_test.load(Ordering::SeqCst) {
+                    bail!("simulated channel email test outage");
+                }
+                Ok(())
+            }
+
+            async fn send_test_notification(
+                &self,
+                _recipient: &str,
+                _settings: &AppSettings,
+            ) -> Result<String> {
+                if self.should_fail_test.load(Ordering::SeqCst) {
+                    bail!("simulated channel notif outage");
+                }
+                Ok("ok".into())
+            }
+        }
+
+        let ntfy = Arc::new(ConfigurableNotifier {
+            should_fail_digest: AtomicBool::new(false),
+            should_fail_test: AtomicBool::new(false),
+        });
+        let smtp = Arc::new(ConfigurableNotifier {
+            should_fail_digest: AtomicBool::new(true),
+            should_fail_test: AtomicBool::new(true),
+        });
+        let multi = MultiNotifier::with_notifiers(ntfy.clone(), smtp.clone());
+
+        let rule = WatchRule {
+            id: "1".into(),
+            group_name: "Amigos".into(),
+            recipient_email: "user@example.com".into(),
+            tracking_description: "Cenas".into(),
+            digest_hour: 21,
+            digest_minute: 30,
+            enabled: true,
+            created_at: Utc::now(),
+        };
+        let decision = DigestDecision {
+            should_notify: true,
+            used_llm: false,
+            estimated_tokens: 0,
+            polls_detected: 1,
+            summary: "Cena el viernes".into(),
+            action_items: vec![],
+        };
+        let settings = AppSettings {
+            notification_channel: NotificationChannel::Both,
+            ..AppSettings::default()
+        };
+
+        // Partial delivery: Ntfy succeeds, SMTP fails -> Ok(Some(warning))
+        let warning = multi
+            .send_digest(&rule, &decision, &settings)
+            .await?
+            .expect("should return warning on partial delivery");
+        assert!(warning.contains("push notification delivered via ntfy, but email failed"));
+
+        // Partial test notification: Ntfy succeeds, SMTP fails -> Ok with warning
+        let test_res = multi
+            .send_test_notification(Some("user@example.com"), &settings)
+            .await?;
+        assert!(test_res.contains("Warning: email delivery failed"));
+
+        // Reverse: SMTP succeeds, Ntfy fails
+        ntfy.should_fail_digest.store(true, Ordering::SeqCst);
+        smtp.should_fail_digest.store(false, Ordering::SeqCst);
+        let warning = multi
+            .send_digest(&rule, &decision, &settings)
+            .await?
+            .expect("should return warning");
+        assert!(warning.contains("email delivered, but push notification via ntfy failed"));
+
+        // Both fail: returns Err
+        ntfy.should_fail_digest.store(true, Ordering::SeqCst);
+        smtp.should_fail_digest.store(true, Ordering::SeqCst);
+        let err = multi
+            .send_digest(&rule, &decision, &settings)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("both notification channels failed")
+        );
+
         Ok(())
     }
 }
