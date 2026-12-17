@@ -799,9 +799,9 @@ mod tests {
             _rule: &WatchRule,
             _decision: &DigestDecision,
             _settings: &AppSettings,
-        ) -> Result<()> {
+        ) -> Result<Option<String>> {
             self.digest_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            Ok(None)
         }
 
         async fn send_test_email(&self, _recipient: &str, _settings: &AppSettings) -> Result<()> {

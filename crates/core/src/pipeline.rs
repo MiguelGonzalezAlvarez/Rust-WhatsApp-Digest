@@ -1,10 +1,11 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, bail};
-use chrono::{Duration, Local, Timelike, Utc};
-use serde::Serialize;
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Duration, Local, NaiveDate, Timelike, Utc};
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::analyzer::DigestAnalyzer;
@@ -13,7 +14,7 @@ use crate::models::{DigestDecision, DigestLogEntry, StoredMessage, WatchRule};
 use crate::notifier::EmailNotifier;
 use crate::storage::Storage;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DigestRunResult {
     pub rule: WatchRule,
     pub filtered: FilteredBatch,
@@ -22,11 +23,99 @@ pub struct DigestRunResult {
     pub dry_run: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleRetryState {
+    pub date: NaiveDate,
+    pub attempts: u32,
+    pub last_attempt_at: Option<DateTime<Local>>,
+    pub next_retry_at: Option<DateTime<Local>>,
+    pub permanent_failure: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduledRuleStatus {
+    Executed(Box<DigestRunResult>),
+    AlreadyRunToday,
+    NotDueYet {
+        due_hour: u8,
+        due_minute: u8,
+    },
+    RetryBackoff {
+        next_retry_at: DateTime<Local>,
+        attempt: u32,
+    },
+    MaxRetriesReached {
+        attempts: u32,
+    },
+    PermanentFailure {
+        reason: String,
+    },
+    TransientFailure {
+        error: String,
+        attempt: u32,
+        next_retry_at: Option<DateTime<Local>>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledRuleRunResult {
+    pub rule_id: String,
+    pub group_name: String,
+    pub status: ScheduledRuleStatus,
+}
+
+pub const MAX_RETRIES: u32 = 3;
+
+pub fn calculate_retry_delay(attempt: u32) -> Duration {
+    match attempt {
+        1 => Duration::minutes(5),
+        2 => Duration::minutes(15),
+        _ => Duration::minutes(45),
+    }
+}
+
+pub fn is_permanent_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(req_err) = cause.downcast_ref::<reqwest::Error>()
+            && let Some(status) = req_err.status()
+        {
+            let code = status.as_u16();
+            if code == 400 || code == 401 || code == 403 || code == 404 || code == 422 {
+                return true;
+            }
+        }
+    }
+
+    let msg = err.to_string().to_lowercase();
+    msg.contains("400")
+        || msg.contains("401")
+        || msg.contains("403")
+        || msg.contains("404")
+        || msg.contains("422")
+        || msg.contains("unauthorized")
+        || msg.contains("forbidden")
+        || msg.contains("invalid recipient")
+        || msg.contains("invalid email")
+        || msg.contains("invalid smtp")
+        || msg.contains("cannot be empty")
+        || msg.contains("not configured")
+        || msg.contains("credentials are not configured")
+        || msg.contains("535")
+        || msg.contains("authentication failed")
+        || msg.contains("bad credentials")
+        || msg.contains("watch rule not found")
+        || msg.contains("not found: rule")
+        || msg.contains("invalid topic")
+        || msg.contains("topic contains forbidden characters")
+        || msg.contains("does not send emails")
+}
+
 #[derive(Clone)]
 pub struct DigestPipeline {
     storage: Storage,
     analyzer: Arc<dyn DigestAnalyzer>,
     notifier: Arc<dyn EmailNotifier>,
+    retry_state: Arc<Mutex<HashMap<String, RuleRetryState>>>,
 }
 
 impl DigestPipeline {
@@ -39,6 +128,20 @@ impl DigestPipeline {
             storage,
             analyzer,
             notifier,
+            retry_state: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn retry_state(&self, rule_id: &str) -> Option<RuleRetryState> {
+        self.retry_state
+            .lock()
+            .ok()
+            .and_then(|map| map.get(rule_id).cloned())
+    }
+
+    pub fn clear_retry_state(&self) {
+        if let Ok(mut map) = self.retry_state.lock() {
+            map.clear();
         }
     }
 
@@ -53,6 +156,17 @@ impl DigestPipeline {
         rule_id: &str,
         dry_run: bool,
         is_scheduled: bool,
+    ) -> Result<DigestRunResult> {
+        self.run_rule_internal_for_date(rule_id, dry_run, is_scheduled, Local::now().date_naive())
+            .await
+    }
+
+    pub async fn run_rule_internal_for_date(
+        &self,
+        rule_id: &str,
+        dry_run: bool,
+        is_scheduled: bool,
+        run_date: NaiveDate,
     ) -> Result<DigestRunResult> {
         let rule = self
             .storage
@@ -69,15 +183,20 @@ impl DigestPipeline {
         let decision = self.analyzer.analyze(&rule, &filtered, &settings).await?;
 
         let mut email_sent = false;
+        let mut delivery_warning = None;
         if decision.should_notify && !dry_run {
-            self.notifier
+            delivery_warning = self
+                .notifier
                 .send_digest(&rule, &decision, &settings)
                 .await?;
             email_sent = true;
         }
 
         if !dry_run {
-            let today = Local::now().date_naive();
+            let summary = match delivery_warning {
+                Some(warn) => format!("{}\n\n[Warning: {}]", decision.summary, warn),
+                None => decision.summary.clone(),
+            };
             let log_entry = DigestLogEntry {
                 id: Uuid::new_v4().to_string(),
                 rule_id: rule.id.clone(),
@@ -88,10 +207,10 @@ impl DigestPipeline {
                 email_sent,
                 used_llm: decision.used_llm,
                 estimated_tokens: decision.estimated_tokens,
-                summary: decision.summary.clone(),
+                summary,
                 is_scheduled,
             };
-            self.storage.record_digest_log(&log_entry, today)?;
+            self.storage.record_digest_log(&log_entry, run_date)?;
         }
 
         Ok(DigestRunResult {
@@ -181,6 +300,180 @@ impl DigestPipeline {
         })
     }
 
+    /// Evaluates all enabled watch rules against the given local datetime, running
+    /// rules that are due and applying bounded exponential backoff and permanent error
+    /// suppression. Returns a vector of execution summaries for each evaluated rule.
+    pub async fn run_due_rules(&self, now: DateTime<Local>) -> Result<Vec<ScheduledRuleRunResult>> {
+        let today = now.date_naive();
+        let cur_hour = now.hour() as u8;
+        let cur_min = now.minute() as u8;
+
+        let rules = self.storage.list_rules()?;
+        let mut results = Vec::new();
+
+        for rule in rules.into_iter().filter(|r| r.enabled) {
+            let reached_time = (cur_hour, cur_min) >= (rule.digest_hour, rule.digest_minute);
+            if !reached_time {
+                results.push(ScheduledRuleRunResult {
+                    rule_id: rule.id.clone(),
+                    group_name: rule.group_name.clone(),
+                    status: ScheduledRuleStatus::NotDueYet {
+                        due_hour: rule.digest_hour,
+                        due_minute: rule.digest_minute,
+                    },
+                });
+                continue;
+            }
+
+            if self.storage.has_run_for_date(&rule.id, today)? {
+                results.push(ScheduledRuleRunResult {
+                    rule_id: rule.id.clone(),
+                    group_name: rule.group_name.clone(),
+                    status: ScheduledRuleStatus::AlreadyRunToday,
+                });
+                continue;
+            }
+
+            let should_skip = {
+                let mut lock = self
+                    .retry_state
+                    .lock()
+                    .map_err(|e| anyhow!("mutex poison: {e}"))?;
+                let state = lock
+                    .entry(rule.id.clone())
+                    .or_insert_with(|| RuleRetryState {
+                        date: today,
+                        attempts: 0,
+                        last_attempt_at: None,
+                        next_retry_at: None,
+                        permanent_failure: None,
+                    });
+
+                if state.date != today {
+                    *state = RuleRetryState {
+                        date: today,
+                        attempts: 0,
+                        last_attempt_at: None,
+                        next_retry_at: None,
+                        permanent_failure: None,
+                    };
+                }
+
+                if let Some(ref reason) = state.permanent_failure {
+                    Some(ScheduledRuleStatus::PermanentFailure {
+                        reason: reason.clone(),
+                    })
+                } else if state.attempts > MAX_RETRIES {
+                    Some(ScheduledRuleStatus::MaxRetriesReached {
+                        attempts: state.attempts,
+                    })
+                } else if let Some(next_retry) = state.next_retry_at {
+                    if now < next_retry {
+                        Some(ScheduledRuleStatus::RetryBackoff {
+                            next_retry_at: next_retry,
+                            attempt: state.attempts,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            if let Some(status) = should_skip {
+                results.push(ScheduledRuleRunResult {
+                    rule_id: rule.id.clone(),
+                    group_name: rule.group_name.clone(),
+                    status,
+                });
+                continue;
+            }
+
+            info!(
+                "running scheduled daily digest for group '{}'",
+                rule.group_name
+            );
+
+            match self
+                .run_rule_internal_for_date(&rule.id, false, true, today)
+                .await
+            {
+                Ok(run_result) => {
+                    if let Ok(mut lock) = self.retry_state.lock() {
+                        lock.remove(&rule.id);
+                    }
+                    results.push(ScheduledRuleRunResult {
+                        rule_id: rule.id.clone(),
+                        group_name: rule.group_name.clone(),
+                        status: ScheduledRuleStatus::Executed(Box::new(run_result)),
+                    });
+                }
+                Err(err) => {
+                    let permanent = is_permanent_error(&err);
+                    let mut lock = self
+                        .retry_state
+                        .lock()
+                        .map_err(|e| anyhow!("mutex poison: {e}"))?;
+                    let state = lock
+                        .entry(rule.id.clone())
+                        .or_insert_with(|| RuleRetryState {
+                            date: today,
+                            attempts: 0,
+                            last_attempt_at: None,
+                            next_retry_at: None,
+                            permanent_failure: None,
+                        });
+
+                    state.attempts += 1;
+                    state.last_attempt_at = Some(now);
+
+                    let status = if permanent {
+                        state.permanent_failure = Some(err.to_string());
+                        state.next_retry_at = None;
+                        error!(
+                            "scheduled digest failed with permanent error for group '{}': {err:#}; suppressing retries for today",
+                            rule.group_name
+                        );
+                        ScheduledRuleStatus::PermanentFailure {
+                            reason: err.to_string(),
+                        }
+                    } else if state.attempts > MAX_RETRIES {
+                        state.next_retry_at = None;
+                        error!(
+                            "scheduled digest for group '{}' failed (attempt {}): {err:#}; retry cap reached, no more retries today",
+                            rule.group_name, state.attempts
+                        );
+                        ScheduledRuleStatus::MaxRetriesReached {
+                            attempts: state.attempts,
+                        }
+                    } else {
+                        let delay = calculate_retry_delay(state.attempts);
+                        let next_retry = now + delay;
+                        state.next_retry_at = Some(next_retry);
+                        warn!(
+                            "scheduled digest for group '{}' failed (attempt {}): {err:#}; backing off until {next_retry}",
+                            rule.group_name, state.attempts
+                        );
+                        ScheduledRuleStatus::TransientFailure {
+                            error: err.to_string(),
+                            attempt: state.attempts,
+                            next_retry_at: Some(next_retry),
+                        }
+                    };
+
+                    results.push(ScheduledRuleRunResult {
+                        rule_id: rule.id.clone(),
+                        group_name: rule.group_name.clone(),
+                        status,
+                    });
+                }
+            }
+        }
+
+        Ok(results)
+    }
+
     /// Background daily scheduler: checks every 60s whether any enabled watch rule
     /// reached its configured local hour:minute and hasn't run yet today.
     /// Exits gracefully when `shutdown_rx` receives `true`.
@@ -211,47 +504,8 @@ impl DigestPipeline {
                 }
 
                 let now = Local::now();
-                let today = now.date_naive();
-                let cur_hour = now.hour() as u8;
-                let cur_min = now.minute() as u8;
-
-                let rules = match pipeline.storage.list_rules() {
-                    Ok(r) => r,
-                    Err(err) => {
-                        error!("scheduler failed to list rules: {err:#}");
-                        continue;
-                    }
-                };
-
-                for rule in rules.into_iter().filter(|r| r.enabled) {
-                    if *shutdown_rx.borrow() {
-                        info!("scheduler aborting pending rule checks due to shutdown");
-                        break;
-                    }
-                    let reached_time =
-                        (cur_hour, cur_min) >= (rule.digest_hour, rule.digest_minute);
-                    if !reached_time {
-                        continue;
-                    }
-                    match pipeline.storage.has_run_for_date(&rule.id, today) {
-                        Ok(true) => continue,
-                        Ok(false) => {}
-                        Err(err) => {
-                            error!("scheduler failed checking run log: {err:#}");
-                            continue;
-                        }
-                    }
-
-                    info!(
-                        "running scheduled daily digest for group '{}'",
-                        rule.group_name
-                    );
-                    if let Err(err) = pipeline.run_rule_internal(&rule.id, false, true).await {
-                        error!(
-                            "scheduled digest failed for group '{}': {err:#}",
-                            rule.group_name
-                        );
-                    }
+                if let Err(err) = pipeline.run_due_rules(now).await {
+                    error!("scheduler failed to evaluate due rules: {err:#}");
                 }
             }
             info!("scheduler background task finished");
@@ -267,7 +521,7 @@ mod tests {
 
     use super::*;
     use crate::analyzer::SmartAnalyzer;
-    use crate::models::{AppSettings, NewWatchRule, StoredMessage};
+    use crate::models::{AppSettings, NewWatchRule, NotificationChannel, StoredMessage};
     use crate::notifier::MultiNotifier;
 
     struct CountingNotifier {
@@ -282,9 +536,9 @@ mod tests {
             _rule: &WatchRule,
             _decision: &DigestDecision,
             _settings: &AppSettings,
-        ) -> Result<()> {
+        ) -> Result<Option<String>> {
             self.sent.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            Ok(None)
         }
 
         async fn send_test_email(&self, _recipient: &str, _settings: &AppSettings) -> Result<()> {
@@ -433,9 +687,9 @@ mod tests {
                 _rule: &WatchRule,
                 _decision: &DigestDecision,
                 _settings: &AppSettings,
-            ) -> Result<()> {
+            ) -> Result<Option<String>> {
                 self.digests.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                Ok(None)
             }
 
             async fn send_test_email(
@@ -557,5 +811,476 @@ mod tests {
         assert!(res.is_ok(), "scheduler did not terminate immediately");
         assert!(res.unwrap().is_ok(), "scheduler task joined with error");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_run_due_rules_schedule_matching_and_already_run() -> Result<()> {
+        use chrono::TimeZone;
+
+        let storage = Storage::open_in_memory()?;
+        let rule = storage.add_rule(NewWatchRule {
+            group_name: "Cena de Navidad".into(),
+            recipient_email: "navidad@example.com".into(),
+            tracking_description: "Encuesta o cena".into(),
+            digest_hour: 21,
+            digest_minute: 30,
+        })?;
+
+        let notifier = Arc::new(CountingNotifier {
+            sent: AtomicUsize::new(0),
+            test_sent: AtomicUsize::new(0),
+        });
+        let pipeline = DigestPipeline::new(
+            storage.clone(),
+            Arc::new(SmartAnalyzer::new()),
+            notifier.clone(),
+        );
+
+        // Simulated time before due time: 21:00 on Dec 16, 2026
+        let before_time = Local
+            .with_ymd_and_hms(2026, 12, 16, 21, 0, 0)
+            .single()
+            .unwrap();
+        let res = pipeline.run_due_rules(before_time).await?;
+        assert_eq!(res.len(), 1);
+        assert_eq!(
+            res[0].status,
+            ScheduledRuleStatus::NotDueYet {
+                due_hour: 21,
+                due_minute: 30
+            }
+        );
+        assert_eq!(notifier.sent.load(Ordering::SeqCst), 0);
+
+        // At due time: 21:30
+        let due_time = Local
+            .with_ymd_and_hms(2026, 12, 16, 21, 30, 0)
+            .single()
+            .unwrap();
+        let res = pipeline.run_due_rules(due_time).await?;
+        assert_eq!(res.len(), 1);
+        match &res[0].status {
+            ScheduledRuleStatus::Executed(run_result) => {
+                assert_eq!(run_result.rule.id, rule.id);
+            }
+            other => panic!("expected Executed, got {other:?}"),
+        }
+
+        // Subsequent check at 21:31 on the same day -> AlreadyRunToday
+        let after_time = Local
+            .with_ymd_and_hms(2026, 12, 16, 21, 31, 0)
+            .single()
+            .unwrap();
+        let res = pipeline.run_due_rules(after_time).await?;
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].status, ScheduledRuleStatus::AlreadyRunToday);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_run_due_rules_bounded_retry_backoff_and_retry_cap() -> Result<()> {
+        use chrono::TimeZone;
+        use std::sync::atomic::AtomicBool;
+
+        struct FailingNotifier {
+            calls: AtomicUsize,
+            should_fail: AtomicBool,
+        }
+
+        #[async_trait]
+        impl EmailNotifier for FailingNotifier {
+            async fn send_digest(
+                &self,
+                _rule: &WatchRule,
+                _decision: &DigestDecision,
+                _settings: &AppSettings,
+            ) -> Result<Option<String>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.should_fail.load(Ordering::SeqCst) {
+                    bail!("transient network timeout communicating with upstream mail server");
+                }
+                Ok(None)
+            }
+
+            async fn send_test_email(
+                &self,
+                _recipient: &str,
+                _settings: &AppSettings,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let storage = Storage::open_in_memory()?;
+        let _rule = storage.add_rule(NewWatchRule {
+            group_name: "Amigos".into(),
+            recipient_email: "test@example.com".into(),
+            tracking_description: "Cena".into(),
+            digest_hour: 21,
+            digest_minute: 30,
+        })?;
+
+        // Add a poll so should_notify = true and send_digest is called
+        storage.store_message(&StoredMessage {
+            id: "msg-poll-1".into(),
+            group_jid: "amigos@g.us".into(),
+            group_name: "Amigos".into(),
+            sender: "User".into(),
+            text: "¿Cena?".into(),
+            is_poll: true,
+            poll_options: vec!["Sí".into(), "No".into()],
+            timestamp: Utc::now(),
+        })?;
+
+        let notifier = Arc::new(FailingNotifier {
+            calls: AtomicUsize::new(0),
+            should_fail: AtomicBool::new(true),
+        });
+        let pipeline = DigestPipeline::new(
+            storage.clone(),
+            Arc::new(SmartAnalyzer::new()),
+            notifier.clone(),
+        );
+
+        // 1. Initial attempt at 21:30 -> fails
+        let t0 = Local
+            .with_ymd_and_hms(2026, 12, 16, 21, 30, 0)
+            .single()
+            .unwrap();
+        let res = pipeline.run_due_rules(t0).await?;
+        assert_eq!(res.len(), 1);
+        let next_retry_1 = match &res[0].status {
+            ScheduledRuleStatus::TransientFailure {
+                attempt,
+                next_retry_at,
+                ..
+            } => {
+                assert_eq!(*attempt, 1);
+                assert_eq!(*next_retry_at, Some(t0 + Duration::minutes(5)));
+                next_retry_at.unwrap()
+            }
+            other => panic!("expected TransientFailure(1), got {other:?}"),
+        };
+        assert_eq!(notifier.calls.load(Ordering::SeqCst), 1);
+
+        // 2. Check 1 minute later (21:31) -> skipped because in backoff window
+        let t1 = Local
+            .with_ymd_and_hms(2026, 12, 16, 21, 31, 0)
+            .single()
+            .unwrap();
+        let res = pipeline.run_due_rules(t1).await?;
+        assert_eq!(res.len(), 1);
+        assert_eq!(
+            res[0].status,
+            ScheduledRuleStatus::RetryBackoff {
+                next_retry_at: next_retry_1,
+                attempt: 1
+            }
+        );
+        // Notifier was NOT called!
+        assert_eq!(notifier.calls.load(Ordering::SeqCst), 1);
+
+        // 3. Retry 1 at 21:35 (after 5 min delay) -> fails, backoff 15m
+        let res = pipeline.run_due_rules(next_retry_1).await?;
+        let next_retry_2 = match &res[0].status {
+            ScheduledRuleStatus::TransientFailure {
+                attempt,
+                next_retry_at,
+                ..
+            } => {
+                assert_eq!(*attempt, 2);
+                assert_eq!(*next_retry_at, Some(next_retry_1 + Duration::minutes(15)));
+                next_retry_at.unwrap()
+            }
+            other => panic!("expected TransientFailure(2), got {other:?}"),
+        };
+        assert_eq!(notifier.calls.load(Ordering::SeqCst), 2);
+
+        // 4. Retry 2 at 21:50 (after 15 min delay) -> fails, backoff 45m
+        let res = pipeline.run_due_rules(next_retry_2).await?;
+        let next_retry_3 = match &res[0].status {
+            ScheduledRuleStatus::TransientFailure {
+                attempt,
+                next_retry_at,
+                ..
+            } => {
+                assert_eq!(*attempt, 3);
+                assert_eq!(*next_retry_at, Some(next_retry_2 + Duration::minutes(45)));
+                next_retry_at.unwrap()
+            }
+            other => panic!("expected TransientFailure(3), got {other:?}"),
+        };
+        assert_eq!(notifier.calls.load(Ordering::SeqCst), 3);
+
+        // 5. Retry 3 at 22:35 (after 45 min delay) -> fails, max retries reached!
+        let res = pipeline.run_due_rules(next_retry_3).await?;
+        match &res[0].status {
+            ScheduledRuleStatus::MaxRetriesReached { attempts } => {
+                assert_eq!(*attempts, 4);
+            }
+            other => panic!("expected MaxRetriesReached, got {other:?}"),
+        }
+        assert_eq!(notifier.calls.load(Ordering::SeqCst), 4);
+
+        // 6. Check at 23:00 -> immediately MaxRetriesReached without calling notifier again
+        let t_late = Local
+            .with_ymd_and_hms(2026, 12, 16, 23, 0, 0)
+            .single()
+            .unwrap();
+        let res = pipeline.run_due_rules(t_late).await?;
+        assert_eq!(
+            res[0].status,
+            ScheduledRuleStatus::MaxRetriesReached { attempts: 4 }
+        );
+        assert_eq!(notifier.calls.load(Ordering::SeqCst), 4);
+
+        // 7. Next day at 21:30 -> automatically resets retry state
+        let t_next_day = Local
+            .with_ymd_and_hms(2026, 12, 17, 21, 30, 0)
+            .single()
+            .unwrap();
+        notifier.should_fail.store(false, Ordering::SeqCst);
+        let res = pipeline.run_due_rules(t_next_day).await?;
+        match &res[0].status {
+            ScheduledRuleStatus::Executed(r) => {
+                assert!(r.email_sent);
+            }
+            other => panic!("expected Executed on next day, got {other:?}"),
+        }
+        assert_eq!(notifier.calls.load(Ordering::SeqCst), 5);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_run_due_rules_permanent_failure_fast_halt() -> Result<()> {
+        use chrono::TimeZone;
+
+        struct PermanentFailNotifier;
+
+        #[async_trait]
+        impl EmailNotifier for PermanentFailNotifier {
+            async fn send_digest(
+                &self,
+                _rule: &WatchRule,
+                _decision: &DigestDecision,
+                _settings: &AppSettings,
+            ) -> Result<Option<String>> {
+                bail!("SMTP 535 5.7.8 Authentication credentials invalid");
+            }
+
+            async fn send_test_email(
+                &self,
+                _recipient: &str,
+                _settings: &AppSettings,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let storage = Storage::open_in_memory()?;
+        let _rule = storage.add_rule(NewWatchRule {
+            group_name: "Amigos".into(),
+            recipient_email: "test@example.com".into(),
+            tracking_description: "Cena".into(),
+            digest_hour: 21,
+            digest_minute: 30,
+        })?;
+
+        storage.store_message(&StoredMessage {
+            id: "msg-poll-2".into(),
+            group_jid: "amigos@g.us".into(),
+            group_name: "Amigos".into(),
+            sender: "User".into(),
+            text: "¿Cena?".into(),
+            is_poll: true,
+            poll_options: vec!["Sí".into(), "No".into()],
+            timestamp: Utc::now(),
+        })?;
+
+        let pipeline = DigestPipeline::new(
+            storage.clone(),
+            Arc::new(SmartAnalyzer::new()),
+            Arc::new(PermanentFailNotifier),
+        );
+
+        let t0 = Local
+            .with_ymd_and_hms(2026, 12, 16, 21, 30, 0)
+            .single()
+            .unwrap();
+        let res = pipeline.run_due_rules(t0).await?;
+        assert_eq!(res.len(), 1);
+        match &res[0].status {
+            ScheduledRuleStatus::PermanentFailure { reason } => {
+                assert!(reason.contains("535"));
+            }
+            other => panic!("expected PermanentFailure, got {other:?}"),
+        }
+
+        // Subsequent check at 21:31 on the same day halts immediately without retry
+        let t1 = Local
+            .with_ymd_and_hms(2026, 12, 16, 21, 31, 0)
+            .single()
+            .unwrap();
+        let res = pipeline.run_due_rules(t1).await?;
+        assert_eq!(res.len(), 1);
+        match &res[0].status {
+            ScheduledRuleStatus::PermanentFailure { reason } => {
+                assert!(reason.contains("535"));
+            }
+            other => panic!("expected PermanentFailure, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_pipeline_partial_both_delivery_prevents_duplicate_runs_and_records_warning()
+    -> Result<()> {
+        use chrono::TimeZone;
+        use std::sync::atomic::AtomicBool;
+
+        struct TestChannel {
+            calls: AtomicUsize,
+            should_fail: AtomicBool,
+        }
+
+        #[async_trait]
+        impl EmailNotifier for TestChannel {
+            async fn send_digest(
+                &self,
+                _rule: &WatchRule,
+                _decision: &DigestDecision,
+                _settings: &AppSettings,
+            ) -> Result<Option<String>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.should_fail.load(Ordering::SeqCst) {
+                    bail!("SMTP mail server connection refused");
+                }
+                Ok(None)
+            }
+
+            async fn send_test_email(
+                &self,
+                _recipient: &str,
+                _settings: &AppSettings,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let storage = Storage::open_in_memory()?;
+        let mut settings = storage.get_settings()?;
+        settings.notification_channel = NotificationChannel::Both;
+        storage.save_settings(&settings)?;
+
+        let rule = storage.add_rule(NewWatchRule {
+            group_name: "Amigos".into(),
+            recipient_email: "test@example.com".into(),
+            tracking_description: "Cena".into(),
+            digest_hour: 21,
+            digest_minute: 30,
+        })?;
+
+        storage.store_message(&StoredMessage {
+            id: "msg-poll-3".into(),
+            group_jid: "amigos@g.us".into(),
+            group_name: "Amigos".into(),
+            sender: "User".into(),
+            text: "¿Cena?".into(),
+            is_poll: true,
+            poll_options: vec!["Sí".into(), "No".into()],
+            timestamp: Utc::now(),
+        })?;
+
+        let ntfy = Arc::new(TestChannel {
+            calls: AtomicUsize::new(0),
+            should_fail: AtomicBool::new(false), // ntfy succeeds
+        });
+        let smtp = Arc::new(TestChannel {
+            calls: AtomicUsize::new(0),
+            should_fail: AtomicBool::new(true), // smtp fails
+        });
+        let multi = Arc::new(MultiNotifier::with_notifiers(ntfy.clone(), smtp.clone()));
+        let pipeline = DigestPipeline::new(storage.clone(), Arc::new(SmartAnalyzer::new()), multi);
+
+        let t0 = Local
+            .with_ymd_and_hms(2026, 12, 16, 21, 30, 0)
+            .single()
+            .unwrap();
+        let res = pipeline.run_due_rules(t0).await?;
+        assert_eq!(res.len(), 1);
+        match &res[0].status {
+            ScheduledRuleStatus::Executed(run_res) => {
+                assert!(run_res.email_sent);
+            }
+            other => panic!("expected Executed on partial success, got {other:?}"),
+        }
+
+        // Verify storage marks run as completed today
+        let today = t0.date_naive();
+        assert!(storage.has_run_for_date(&rule.id, today)?);
+
+        // Verify digest_logs includes the warning
+        let logs = storage.list_digest_logs(5)?;
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].email_sent);
+        assert!(
+            logs[0]
+                .summary
+                .contains("[Warning: push notification delivered via ntfy, but email failed")
+        );
+
+        // Subsequent check at 21:31 -> AlreadyRunToday (NO duplicate push notification!)
+        let t1 = Local
+            .with_ymd_and_hms(2026, 12, 16, 21, 31, 0)
+            .single()
+            .unwrap();
+        let res = pipeline.run_due_rules(t1).await?;
+        assert_eq!(res[0].status, ScheduledRuleStatus::AlreadyRunToday);
+        assert_eq!(ntfy.calls.load(Ordering::SeqCst), 1); // exactly 1 push notification sent!
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_is_permanent_error_classification() {
+        assert!(is_permanent_error(&anyhow::anyhow!(
+            "SMTP 535 Authentication credentials invalid"
+        )));
+        assert!(is_permanent_error(&anyhow::anyhow!(
+            "HTTP 401 Unauthorized"
+        )));
+        assert!(is_permanent_error(&anyhow::anyhow!("HTTP 403 Forbidden")));
+        assert!(is_permanent_error(&anyhow::anyhow!(
+            "invalid recipient email address"
+        )));
+        assert!(is_permanent_error(&anyhow::anyhow!(
+            "watch rule not found: 123"
+        )));
+        assert!(is_permanent_error(&anyhow::anyhow!(
+            "recipient email address cannot be empty"
+        )));
+        assert!(is_permanent_error(&anyhow::anyhow!(
+            "SMTP credentials are not configured in settings"
+        )));
+        assert!(is_permanent_error(&anyhow::anyhow!(
+            "ntfy server returned HTTP 400: Bad Request"
+        )));
+        assert!(is_permanent_error(&anyhow::anyhow!(
+            "ntfy server returned HTTP 404: Not Found"
+        )));
+        assert!(is_permanent_error(&anyhow::anyhow!(
+            "HTTP 422 Unprocessable Entity"
+        )));
+
+        // Transient errors
+        assert!(!is_permanent_error(&anyhow::anyhow!(
+            "connection reset by peer"
+        )));
+        assert!(!is_permanent_error(&anyhow::anyhow!(
+            "temporary network timeout"
+        )));
+        assert!(!is_permanent_error(&anyhow::anyhow!(
+            "503 Service Unavailable"
+        )));
     }
 }
