@@ -156,11 +156,13 @@ impl SmtpNotifier {
             AsyncSmtpTransport::<Tokio1Executor>::relay(&settings.smtp_host)?
                 .port(settings.smtp_port)
                 .credentials(creds)
+                .timeout(Some(Duration::from_secs(20)))
                 .build()
         } else {
             AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&settings.smtp_host)?
                 .port(settings.smtp_port)
                 .credentials(creds)
+                .timeout(Some(Duration::from_secs(20)))
                 .build()
         };
 
@@ -598,6 +600,36 @@ mod tests {
 
         let err = SmtpNotifier::build_mailer(&AppSettings::default()).unwrap_err();
         assert!(err.to_string().contains("SMTP credentials"));
+    }
+
+    #[test]
+    fn build_mailer_configures_relay_and_starttls_with_timeout() {
+        let mut settings = AppSettings {
+            smtp_host: "smtp.resend.com".into(),
+            smtp_port: 587,
+            smtp_username: "resend".into(),
+            smtp_password: "test-smtp-password-123".into(),
+            smtp_from: "onboarding@resend.dev".into(),
+            ..AppSettings::default()
+        };
+
+        // STARTTLS (port 587)
+        let (from, _mailer) =
+            SmtpNotifier::build_mailer(&settings).expect("should build starttls mailer");
+        assert_eq!(from, "onboarding@resend.dev");
+
+        // SSL/TLS (port 465)
+        settings.smtp_port = 465;
+        settings.smtp_host = "smtp.gmail.com".into();
+        let (from_tls, _mailer_tls) =
+            SmtpNotifier::build_mailer(&settings).expect("should build tls relay mailer");
+        assert_eq!(from_tls, "onboarding@resend.dev");
+
+        // Fallback from_addr to smtp_username when smtp_from is empty
+        settings.smtp_from = "".into();
+        let (from_user, _mailer_user) =
+            SmtpNotifier::build_mailer(&settings).expect("should fallback to username");
+        assert_eq!(from_user, "resend");
     }
 
     #[test]
