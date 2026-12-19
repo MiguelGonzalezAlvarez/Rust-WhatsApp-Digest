@@ -491,7 +491,7 @@ impl Storage {
         Ok(settings)
     }
 
-    fn apply_smtp_env_fallbacks(settings: &mut AppSettings) {
+    pub(crate) fn apply_smtp_env_fallbacks(settings: &mut AppSettings) {
         let db_has_no_smtp_creds = settings.smtp_password.is_empty();
 
         if (settings.smtp_host.trim().is_empty() || db_has_no_smtp_creds)
@@ -837,6 +837,147 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].id, "msg-race-1");
         assert_eq!(msgs[0].text, "¿Quién juega el viernes?");
+
+        Ok(())
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn new(vars: &[(&'static str, Option<&str>)]) -> Self {
+            let mut saved = Vec::new();
+            for &(key, val) in vars {
+                saved.push((key, std::env::var(key).ok()));
+                // SAFETY: Tests are serialized via ENV_LOCK to prevent concurrent env mutation.
+                unsafe {
+                    match val {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, val) in &self.saved {
+                // SAFETY: Tests are serialized via ENV_LOCK to restore original env state.
+                unsafe {
+                    match val {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_apply_smtp_env_fallbacks_overrides_empty_credentials() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvGuard::new(&[
+            ("RWD_SMTP_HOST", Some("smtp.mailprovider.com")),
+            ("RWD_SMTP_PORT", Some("465")),
+            ("RWD_SMTP_USERNAME", Some("alerts@mailprovider.com")),
+            ("RWD_SMTP_PASSWORD", Some("secret-token-123")),
+            ("RWD_SMTP_FROM", Some("no-reply@mailprovider.com")),
+        ]);
+
+        let mut settings = AppSettings::default();
+        // Defaults have empty smtp_password
+        assert!(settings.smtp_password.is_empty());
+
+        Storage::apply_smtp_env_fallbacks(&mut settings);
+
+        assert_eq!(settings.smtp_host, "smtp.mailprovider.com");
+        assert_eq!(settings.smtp_port, 465);
+        assert_eq!(settings.smtp_username, "alerts@mailprovider.com");
+        assert_eq!(settings.smtp_password, "secret-token-123");
+        assert_eq!(settings.smtp_from, "no-reply@mailprovider.com");
+    }
+
+    #[test]
+    fn test_apply_smtp_env_fallbacks_preserves_existing_configured_credentials() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvGuard::new(&[
+            ("RWD_SMTP_HOST", Some("smtp.env-override.com")),
+            ("RWD_SMTP_PORT", Some("2525")),
+            ("RWD_SMTP_USERNAME", Some("env-user@domain.com")),
+            ("RWD_SMTP_PASSWORD", Some("env-password")),
+            ("RWD_SMTP_FROM", Some("env-from@domain.com")),
+        ]);
+
+        let mut settings = AppSettings {
+            smtp_host: "smtp.db-configured.com".into(),
+            smtp_port: 587,
+            smtp_username: "db-user".into(),
+            smtp_password: "db-configured-password".into(),
+            smtp_from: "db-from@domain.com".into(),
+            ..AppSettings::default()
+        };
+
+        Storage::apply_smtp_env_fallbacks(&mut settings);
+
+        // All configured values in DB must be preserved when password is present
+        assert_eq!(settings.smtp_host, "smtp.db-configured.com");
+        assert_eq!(settings.smtp_port, 587);
+        assert_eq!(settings.smtp_username, "db-user");
+        assert_eq!(settings.smtp_password, "db-configured-password");
+        assert_eq!(settings.smtp_from, "db-from@domain.com");
+    }
+
+    #[test]
+    fn test_apply_smtp_env_fallbacks_ignores_invalid_port_and_empty_values() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvGuard::new(&[
+            ("RWD_SMTP_HOST", Some("   ")),
+            ("RWD_SMTP_PORT", Some("invalid-port")),
+            ("RWD_SMTP_USERNAME", Some("")),
+            ("RWD_SMTP_PASSWORD", Some("")),
+            ("RWD_SMTP_FROM", Some("   ")),
+        ]);
+
+        let mut settings = AppSettings::default();
+        let default_host = settings.smtp_host.clone();
+        let default_port = settings.smtp_port;
+        let default_username = settings.smtp_username.clone();
+        let default_from = settings.smtp_from.clone();
+
+        Storage::apply_smtp_env_fallbacks(&mut settings);
+
+        // Invalid or empty env values must not overwrite default settings
+        assert_eq!(settings.smtp_host, default_host);
+        assert_eq!(settings.smtp_port, default_port);
+        assert_eq!(settings.smtp_username, default_username);
+        assert_eq!(settings.smtp_password, "");
+        assert_eq!(settings.smtp_from, default_from);
+    }
+
+    #[test]
+    fn test_storage_get_settings_applies_env_fallbacks_on_init() -> Result<()> {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = EnvGuard::new(&[
+            ("RWD_SMTP_HOST", Some("smtp.headless-host.org")),
+            ("RWD_SMTP_PORT", Some("587")),
+            ("RWD_SMTP_USERNAME", Some("headless-user")),
+            ("RWD_SMTP_PASSWORD", Some("headless-pass")),
+            ("RWD_SMTP_FROM", Some("headless@host.org")),
+        ]);
+
+        let store = Storage::open_in_memory()?;
+        let settings = store.get_settings()?;
+
+        assert_eq!(settings.smtp_host, "smtp.headless-host.org");
+        assert_eq!(settings.smtp_port, 587);
+        assert_eq!(settings.smtp_username, "headless-user");
+        assert_eq!(settings.smtp_password, "headless-pass");
+        assert_eq!(settings.smtp_from, "headless@host.org");
 
         Ok(())
     }
