@@ -259,6 +259,8 @@ impl WhatsAppBridge {
                                 return;
                             }
 
+                            let timestamp = resolve_message_timestamp(ctx.info.timestamp.as_millis());
+
                             let record = StoredMessage {
                                 id: ctx.info.id.to_string(),
                                 group_jid: chat_jid,
@@ -267,7 +269,7 @@ impl WhatsAppBridge {
                                 text,
                                 is_poll,
                                 poll_options,
-                                timestamp: Utc::now(),
+                                timestamp,
                             };
 
                             if let Err(err) = store.store_message(&record) {
@@ -404,6 +406,16 @@ pub fn is_terminal_logout(reason: &RunCompletionReason) -> bool {
             ..
         }
     )
+}
+
+/// Resolves the actual message timestamp from raw Unix milliseconds reported by WhatsApp.
+/// Falls back to `Utc::now()` when the timestamp is missing, zero, or non-positive.
+pub fn resolve_message_timestamp(raw_millis: i64) -> chrono::DateTime<Utc> {
+    if raw_millis > 0 {
+        chrono::DateTime::from_timestamp_millis(raw_millis).unwrap_or_else(Utc::now)
+    } else {
+        Utc::now()
+    }
 }
 
 impl Default for WhatsAppBridge {
@@ -673,5 +685,25 @@ mod tests {
         assert!(res.unwrap().is_ok(), "bridge spawn task joined with error");
         assert_eq!(bridge.status(), ConnectionStatus::Disconnected);
         Ok(())
+    }
+
+    #[test]
+    fn test_resolve_message_timestamp() {
+        // Valid positive timestamp in milliseconds
+        let ts_millis = 1_700_000_000_000i64;
+        let resolved = resolve_message_timestamp(ts_millis);
+        assert_eq!(resolved.timestamp_millis(), ts_millis);
+
+        // Zero timestamp falls back to Utc::now() (recent within 5 seconds)
+        let before_zero = Utc::now();
+        let fallback_zero = resolve_message_timestamp(0);
+        let after_zero = Utc::now();
+        assert!(fallback_zero >= before_zero && fallback_zero <= after_zero);
+
+        // Negative timestamp falls back to Utc::now()
+        let before_neg = Utc::now();
+        let fallback_neg = resolve_message_timestamp(-1000);
+        let after_neg = Utc::now();
+        assert!(fallback_neg >= before_neg && fallback_neg <= after_neg);
     }
 }

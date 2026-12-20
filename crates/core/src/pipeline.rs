@@ -65,6 +65,8 @@ pub struct ScheduledRuleRunResult {
 }
 
 pub const MAX_RETRIES: u32 = 3;
+pub const DEFAULT_DIGEST_LOOKBACK_HOURS: i64 = 24;
+pub const MAX_DIGEST_LOOKBACK_HOURS: i64 = 48;
 
 pub fn calculate_retry_delay(attempt: u32) -> Duration {
     match attempt {
@@ -161,6 +163,27 @@ impl DigestPipeline {
             .await
     }
 
+    /// Computes the start of the message query window for a rule based on the last
+    /// successful scheduled digest watermark, clamped between `[now - 48h, now]`.
+    /// Falls back to `now - 24h` on the first run when no watermark exists.
+    pub fn calculate_digest_window_since(
+        &self,
+        rule_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<DateTime<Utc>> {
+        let max_lookback = Duration::hours(MAX_DIGEST_LOOKBACK_HOURS);
+        let default_lookback = Duration::hours(DEFAULT_DIGEST_LOOKBACK_HOURS);
+        let earliest_allowed = now - max_lookback;
+
+        match self.storage.last_scheduled_digest_sent_at(rule_id)? {
+            Some(watermark) => {
+                let clamped = watermark.max(earliest_allowed).min(now);
+                Ok(clamped)
+            }
+            None => Ok(now - default_lookback),
+        }
+    }
+
     pub async fn run_rule_internal_for_date(
         &self,
         rule_id: &str,
@@ -168,12 +191,25 @@ impl DigestPipeline {
         is_scheduled: bool,
         run_date: NaiveDate,
     ) -> Result<DigestRunResult> {
+        self.run_rule_internal_at(rule_id, dry_run, is_scheduled, run_date, Utc::now())
+            .await
+    }
+
+    pub async fn run_rule_internal_at(
+        &self,
+        rule_id: &str,
+        dry_run: bool,
+        is_scheduled: bool,
+        run_date: NaiveDate,
+        now: DateTime<Utc>,
+    ) -> Result<DigestRunResult> {
         let rule = self
             .storage
             .get_rule(rule_id)?
             .with_context(|| format!("watch rule not found: {rule_id}"))?;
 
-        let since = Utc::now() - Duration::hours(24);
+        let run_start = now;
+        let since = self.calculate_digest_window_since(rule_id, run_start)?;
         let raw_messages = self
             .storage
             .messages_for_group_since(&rule.group_name, since)?;
@@ -202,7 +238,7 @@ impl DigestPipeline {
                 rule_id: rule.id.clone(),
                 group_name: rule.group_name.clone(),
                 recipient_email: rule.recipient_email.clone(),
-                sent_at: Utc::now(),
+                sent_at: run_start,
                 should_notify: decision.should_notify,
                 email_sent,
                 used_llm: decision.used_llm,
@@ -396,7 +432,7 @@ impl DigestPipeline {
             );
 
             match self
-                .run_rule_internal_for_date(&rule.id, false, true, today)
+                .run_rule_internal_at(&rule.id, false, true, today, now.with_timezone(&Utc))
                 .await
             {
                 Ok(run_result) => {
@@ -1282,5 +1318,375 @@ mod tests {
         assert!(!is_permanent_error(&anyhow::anyhow!(
             "503 Service Unavailable"
         )));
+    }
+
+    #[tokio::test]
+    async fn test_calculate_digest_window_since_defaults_and_clamping() -> Result<()> {
+        let storage = Storage::open_in_memory()?;
+        let rule = storage.add_rule(NewWatchRule {
+            group_name: "Window Test Group".into(),
+            recipient_email: "test@example.com".into(),
+            tracking_description: "Encuestas".into(),
+            digest_hour: 21,
+            digest_minute: 30,
+        })?;
+        let pipeline = DigestPipeline::new(
+            storage.clone(),
+            Arc::new(SmartAnalyzer::new()),
+            Arc::new(CountingNotifier {
+                sent: AtomicUsize::new(0),
+                test_sent: AtomicUsize::new(0),
+            }),
+        );
+
+        let now = Utc::now();
+
+        // 1. No watermark exists -> default 24h lookback
+        let since_default = pipeline.calculate_digest_window_since(&rule.id, now)?;
+        let diff_hours = (now - since_default).num_hours();
+        assert_eq!(diff_hours, 24);
+
+        // 2. Normal watermark 10 hours ago -> uses 10 hours ago
+        let wm_normal = now - Duration::hours(10);
+        storage.record_digest_log(
+            &DigestLogEntry {
+                id: "wm-10h".into(),
+                rule_id: rule.id.clone(),
+                group_name: rule.group_name.clone(),
+                recipient_email: rule.recipient_email.clone(),
+                sent_at: wm_normal,
+                should_notify: true,
+                email_sent: true,
+                used_llm: false,
+                estimated_tokens: 0,
+                summary: "wm-10h".into(),
+                is_scheduled: true,
+            },
+            wm_normal.date_naive(),
+        )?;
+        let since_normal = pipeline.calculate_digest_window_since(&rule.id, now)?;
+        assert_eq!(
+            since_normal.timestamp_millis(),
+            wm_normal.timestamp_millis()
+        );
+
+        // 3. Old watermark 60 hours ago (> 48h clamp) -> clamped to exactly 48 hours
+        let wm_old = now - Duration::hours(60);
+        let storage_old = Storage::open_in_memory()?;
+        let rule_old = storage_old.add_rule(NewWatchRule {
+            group_name: "Old Group".into(),
+            recipient_email: "test@example.com".into(),
+            tracking_description: "Encuestas".into(),
+            digest_hour: 21,
+            digest_minute: 30,
+        })?;
+        storage_old.record_digest_log(
+            &DigestLogEntry {
+                id: "wm-60h".into(),
+                rule_id: rule_old.id.clone(),
+                group_name: rule_old.group_name.clone(),
+                recipient_email: rule_old.recipient_email.clone(),
+                sent_at: wm_old,
+                should_notify: true,
+                email_sent: true,
+                used_llm: false,
+                estimated_tokens: 0,
+                summary: "wm-60h".into(),
+                is_scheduled: true,
+            },
+            wm_old.date_naive(),
+        )?;
+        let pipeline_old = DigestPipeline::new(
+            storage_old,
+            Arc::new(SmartAnalyzer::new()),
+            Arc::new(CountingNotifier {
+                sent: AtomicUsize::new(0),
+                test_sent: AtomicUsize::new(0),
+            }),
+        );
+        let since_clamped = pipeline_old.calculate_digest_window_since(&rule_old.id, now)?;
+        assert_eq!(
+            since_clamped.timestamp_millis(),
+            (now - Duration::hours(48)).timestamp_millis()
+        );
+
+        // 4. Clock skew watermark in the future -> clamped to now
+        let wm_future = now + Duration::hours(2);
+        let storage_future = Storage::open_in_memory()?;
+        let rule_future = storage_future.add_rule(NewWatchRule {
+            group_name: "Future Group".into(),
+            recipient_email: "test@example.com".into(),
+            tracking_description: "Encuestas".into(),
+            digest_hour: 21,
+            digest_minute: 30,
+        })?;
+        storage_future.record_digest_log(
+            &DigestLogEntry {
+                id: "wm-future".into(),
+                rule_id: rule_future.id.clone(),
+                group_name: rule_future.group_name.clone(),
+                recipient_email: rule_future.recipient_email.clone(),
+                sent_at: wm_future,
+                should_notify: true,
+                email_sent: true,
+                used_llm: false,
+                estimated_tokens: 0,
+                summary: "wm-future".into(),
+                is_scheduled: true,
+            },
+            wm_future.date_naive(),
+        )?;
+        let pipeline_future = DigestPipeline::new(
+            storage_future,
+            Arc::new(SmartAnalyzer::new()),
+            Arc::new(CountingNotifier {
+                sent: AtomicUsize::new(0),
+                test_sent: AtomicUsize::new(0),
+            }),
+        );
+        let since_future = pipeline_future.calculate_digest_window_since(&rule_future.id, now)?;
+        assert_eq!(since_future.timestamp_millis(), now.timestamp_millis());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_watermark_windowing_prevents_duplicate_polls_across_consecutive_runs()
+    -> Result<()> {
+        let storage = Storage::open_in_memory()?;
+        let rule = storage.add_rule(NewWatchRule {
+            group_name: "Dinner Club".into(),
+            recipient_email: "test@example.com".into(),
+            tracking_description: "Cena viernes".into(),
+            digest_hour: 21,
+            digest_minute: 30,
+        })?;
+        let notifier = Arc::new(CountingNotifier {
+            sent: AtomicUsize::new(0),
+            test_sent: AtomicUsize::new(0),
+        });
+        let pipeline = DigestPipeline::new(
+            storage.clone(),
+            Arc::new(SmartAnalyzer::new()),
+            notifier.clone(),
+        );
+
+        let now = Utc::now();
+        // Day 1: Poll message arrives 22 hours ago
+        let p1_time = now - Duration::hours(22);
+        storage.store_message(&StoredMessage {
+            id: "poll-p1".into(),
+            group_jid: "club@g.us".into(),
+            group_name: "Dinner Club".into(),
+            sender: "Elena".into(),
+            text: "¿Cena este viernes?".into(),
+            is_poll: true,
+            poll_options: vec!["Sí".into(), "No".into()],
+            timestamp: p1_time,
+        })?;
+
+        // Day 1 scheduled run executed 20 hours ago
+        let day1_time = now - Duration::hours(20);
+        let day1_date = day1_time.date_naive();
+        let day1_res = pipeline
+            .run_rule_internal_at(&rule.id, false, true, day1_date, day1_time)
+            .await?;
+        assert!(day1_res.decision.should_notify);
+        assert_eq!(day1_res.decision.polls_detected, 1);
+        assert_eq!(notifier.sent.load(Ordering::SeqCst), 1);
+
+        // Day 2: Second poll arrives 2 hours ago
+        let p2_time = now - Duration::hours(2);
+        storage.store_message(&StoredMessage {
+            id: "poll-p2".into(),
+            group_jid: "club@g.us".into(),
+            group_name: "Dinner Club".into(),
+            sender: "Marcos".into(),
+            text: "¿Quién lleva el postre?".into(),
+            is_poll: true,
+            poll_options: vec!["Tarta".into(), "Helado".into()],
+            timestamp: p2_time,
+        })?;
+
+        // Day 2 scheduled run executes now (20 hours after Day 1 run).
+        // With fixed 24h window, Day 2 would look back to `now - 24h`, overlapping with P1 (`now - 22h`).
+        // With watermark windowing, Day 2 looks back only to Day 1's watermark (`now - 20h`).
+        let day2_date = now.date_naive();
+        let day2_res = pipeline
+            .run_rule_internal_at(&rule.id, false, true, day2_date, now)
+            .await?;
+        assert!(day2_res.decision.should_notify);
+        // CRUCIAL: Exactly 1 poll detected in Day 2's run (P2), not 2 polls!
+        assert_eq!(day2_res.decision.polls_detected, 1);
+        assert_eq!(day2_res.filtered.total_raw_messages, 1);
+        assert_eq!(day2_res.filtered.polls.len(), 1);
+        assert_eq!(
+            day2_res.filtered.polls[0].question,
+            "¿Quién lleva el postre?"
+        );
+        assert_eq!(notifier.sent.load(Ordering::SeqCst), 2);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_watermark_windowing_captures_messages_during_laptop_sleep() -> Result<()> {
+        let storage = Storage::open_in_memory()?;
+        let rule = storage.add_rule(NewWatchRule {
+            group_name: "Sleep Group".into(),
+            recipient_email: "test@example.com".into(),
+            tracking_description: "Encuesta".into(),
+            digest_hour: 21,
+            digest_minute: 30,
+        })?;
+        let notifier = Arc::new(CountingNotifier {
+            sent: AtomicUsize::new(0),
+            test_sent: AtomicUsize::new(0),
+        });
+        let pipeline = DigestPipeline::new(
+            storage.clone(),
+            Arc::new(SmartAnalyzer::new()),
+            notifier.clone(),
+        );
+
+        let now = Utc::now();
+        // Day 1 scheduled run executed 35 hours ago (before laptop sleep)
+        let day1_time = now - Duration::hours(35);
+        storage.record_digest_log(
+            &DigestLogEntry {
+                id: "log-day1".into(),
+                rule_id: rule.id.clone(),
+                group_name: rule.group_name.clone(),
+                recipient_email: rule.recipient_email.clone(),
+                sent_at: day1_time,
+                should_notify: false,
+                email_sent: false,
+                used_llm: false,
+                estimated_tokens: 0,
+                summary: "Day 1 empty run".into(),
+                is_scheduled: true,
+            },
+            day1_time.date_naive(),
+        )?;
+
+        // Message arrived 30 hours ago while laptop was asleep
+        let sleep_poll_time = now - Duration::hours(30);
+        storage.store_message(&StoredMessage {
+            id: "poll-during-sleep".into(),
+            group_jid: "sleep@g.us".into(),
+            group_name: "Sleep Group".into(),
+            sender: "David".into(),
+            text: "¿Plan de fin de semana?".into(),
+            is_poll: true,
+            poll_options: vec!["Playa".into(), "Montaña".into()],
+            timestamp: sleep_poll_time,
+        })?;
+
+        // Laptop wakes up late now.
+        // A naive 24h lookback would query from `now - 24h`, missing the message from 30h ago!
+        // Watermark windowing queries since Day 1's watermark (35h ago, within 48h max clamp).
+        let day2_res = pipeline
+            .run_rule_internal_for_date(&rule.id, false, true, now.date_naive())
+            .await?;
+
+        assert!(day2_res.decision.should_notify);
+        assert_eq!(day2_res.decision.polls_detected, 1);
+        assert_eq!(day2_res.filtered.total_raw_messages, 1);
+        assert_eq!(day2_res.filtered.polls.len(), 1);
+        assert_eq!(
+            day2_res.filtered.polls[0].question,
+            "¿Plan de fin de semana?"
+        );
+        assert_eq!(notifier.sent.load(Ordering::SeqCst), 1);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_manual_run_does_not_advance_scheduled_watermark() -> Result<()> {
+        let storage = Storage::open_in_memory()?;
+        let rule = storage.add_rule(NewWatchRule {
+            group_name: "Manual Run Isolation Group".into(),
+            recipient_email: "test@example.com".into(),
+            tracking_description: "Encuesta".into(),
+            digest_hour: 21,
+            digest_minute: 30,
+        })?;
+        let notifier = Arc::new(CountingNotifier {
+            sent: AtomicUsize::new(0),
+            test_sent: AtomicUsize::new(0),
+        });
+        let pipeline = DigestPipeline::new(
+            storage.clone(),
+            Arc::new(SmartAnalyzer::new()),
+            notifier.clone(),
+        );
+
+        let now = Utc::now();
+        // Day 1 scheduled run at T - 20h
+        let day1_time = now - Duration::hours(20);
+        storage.record_digest_log(
+            &DigestLogEntry {
+                id: "log-day1-sched".into(),
+                rule_id: rule.id.clone(),
+                group_name: rule.group_name.clone(),
+                recipient_email: rule.recipient_email.clone(),
+                sent_at: day1_time,
+                should_notify: false,
+                email_sent: false,
+                used_llm: false,
+                estimated_tokens: 0,
+                summary: "Day 1 run".into(),
+                is_scheduled: true,
+            },
+            day1_time.date_naive(),
+        )?;
+
+        // Message arrives at T - 12h
+        let poll_midday_time = now - Duration::hours(12);
+        storage.store_message(&StoredMessage {
+            id: "poll-midday".into(),
+            group_jid: "manual@g.us".into(),
+            group_name: "Manual Run Isolation Group".into(),
+            sender: "Sara".into(),
+            text: "¿Almorzamos?".into(),
+            is_poll: true,
+            poll_options: vec!["Sí".into(), "No".into()],
+            timestamp: poll_midday_time,
+        })?;
+
+        // User manually triggers run at T - 5h (is_scheduled = false)
+        let manual_time = now - Duration::hours(5);
+        let manual_res = pipeline
+            .run_rule_internal_for_date(&rule.id, false, false, manual_time.date_naive())
+            .await?;
+        assert!(manual_res.decision.should_notify);
+        assert_eq!(manual_res.decision.polls_detected, 1);
+
+        // Verify watermark is STILL Day 1 (T - 20h), NOT manual run time (T - 5h)
+        let current_watermark = storage.last_scheduled_digest_sent_at(&rule.id)?;
+        assert_eq!(
+            current_watermark.map(|w| w.timestamp_millis()),
+            Some(day1_time.timestamp_millis())
+        );
+
+        // Day 2 scheduled evening run runs now at T.
+        // It must query from Day 1 watermark (T - 20h), so midday message is NOT missed!
+        let window_since = pipeline.calculate_digest_window_since(&rule.id, now)?;
+        assert_eq!(
+            window_since.timestamp_millis(),
+            day1_time.timestamp_millis()
+        );
+
+        let day2_res = pipeline
+            .run_rule_internal_for_date(&rule.id, false, true, now.date_naive())
+            .await?;
+        assert!(day2_res.decision.should_notify);
+        assert_eq!(day2_res.decision.polls_detected, 1);
+        assert_eq!(day2_res.filtered.total_raw_messages, 1);
+        assert_eq!(day2_res.filtered.polls.len(), 1);
+        assert_eq!(day2_res.filtered.polls[0].question, "¿Almorzamos?");
+
+        Ok(())
     }
 }
