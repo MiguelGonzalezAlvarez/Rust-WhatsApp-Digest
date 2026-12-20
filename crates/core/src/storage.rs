@@ -11,6 +11,19 @@ use crate::models::{
     StoredMessage, WatchRule, default_ntfy_server_url, generate_ntfy_topic,
 };
 
+/// Formats a UTC timestamp into canonical ISO 8601 / RFC 3339 with millisecond precision and 'Z'.
+/// Fixed at exactly 24 characters: `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+pub fn format_normalized_timestamp(dt: &DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// Parses an RFC 3339 timestamp into a `DateTime<Utc>`, falling back to `Utc::now()` on error.
+pub fn parse_timestamp(raw: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now())
+}
+
 #[derive(Clone)]
 pub struct Storage {
     conn: Arc<Mutex<Connection>>,
@@ -102,7 +115,13 @@ impl Storage {
         .context("failed to initialize database schema")?;
 
         Self::migrate_digest_logs_is_scheduled(&conn)?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_digest_logs_rule_scheduled ON digest_logs(rule_id, is_scheduled, sent_at)",
+            [],
+        )
+        .context("failed to create idx_digest_logs_rule_scheduled")?;
         Self::migrate_app_settings_ntfy_columns(&conn)?;
+        Self::migrate_normalize_timestamps(&conn)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -157,6 +176,79 @@ impl Storage {
         Ok(())
     }
 
+    fn migrate_normalize_timestamps(conn: &Connection) -> Result<()> {
+        let mut stmt = conn.prepare(
+            "SELECT id, timestamp FROM messages WHERE timestamp NOT LIKE '%Z' OR LENGTH(timestamp) != 24",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let raw: String = row.get(1)?;
+            Ok((id, raw))
+        })?;
+        let mut msgs_to_update = Vec::new();
+        for r in rows {
+            let (id, raw) = r?;
+            if let Ok(parsed) = DateTime::parse_from_rfc3339(&raw) {
+                let normalized = format_normalized_timestamp(&parsed.with_timezone(&Utc));
+                msgs_to_update.push((id, normalized));
+            }
+        }
+        for (id, norm) in msgs_to_update {
+            conn.execute(
+                "UPDATE messages SET timestamp = ?1 WHERE id = ?2",
+                params![norm, id],
+            )?;
+        }
+
+        let mut stmt = conn.prepare(
+            "SELECT id, sent_at FROM digest_logs WHERE sent_at NOT LIKE '%Z' OR LENGTH(sent_at) != 24",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let raw: String = row.get(1)?;
+            Ok((id, raw))
+        })?;
+        let mut logs_to_update = Vec::new();
+        for r in rows {
+            let (id, raw) = r?;
+            if let Ok(parsed) = DateTime::parse_from_rfc3339(&raw) {
+                let normalized = format_normalized_timestamp(&parsed.with_timezone(&Utc));
+                logs_to_update.push((id, normalized));
+            }
+        }
+        for (id, norm) in logs_to_update {
+            conn.execute(
+                "UPDATE digest_logs SET sent_at = ?1 WHERE id = ?2",
+                params![norm, id],
+            )?;
+        }
+
+        let mut stmt = conn.prepare(
+            "SELECT id, created_at FROM watch_rules WHERE created_at NOT LIKE '%Z' OR LENGTH(created_at) != 24",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let raw: String = row.get(1)?;
+            Ok((id, raw))
+        })?;
+        let mut rules_to_update = Vec::new();
+        for r in rows {
+            let (id, raw) = r?;
+            if let Ok(parsed) = DateTime::parse_from_rfc3339(&raw) {
+                let normalized = format_normalized_timestamp(&parsed.with_timezone(&Utc));
+                rules_to_update.push((id, normalized));
+            }
+        }
+        for (id, norm) in rules_to_update {
+            conn.execute(
+                "UPDATE watch_rules SET created_at = ?1 WHERE id = ?2",
+                params![norm, id],
+            )?;
+        }
+
+        Ok(())
+    }
+
     fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>> {
         self.conn
             .lock()
@@ -188,7 +280,7 @@ impl Storage {
                 i64::from(rule.digest_hour),
                 i64::from(rule.digest_minute),
                 i64::from(rule.enabled),
-                rule.created_at.to_rfc3339(),
+                format_normalized_timestamp(&rule.created_at),
             ],
         )?;
         Ok(rule)
@@ -202,9 +294,7 @@ impl Storage {
         )?;
         let rows = stmt.query_map([], |row| {
             let created_raw: String = row.get(7)?;
-            let created_at = DateTime::parse_from_rfc3339(&created_raw)
-                .map(|d| d.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
+            let created_at = parse_timestamp(&created_raw);
             Ok(WatchRule {
                 id: row.get(0)?,
                 group_name: row.get(1)?,
@@ -228,9 +318,7 @@ impl Storage {
             params![id],
             |row| {
                 let created_raw: String = row.get(7)?;
-                let created_at = DateTime::parse_from_rfc3339(&created_raw)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now());
+                let created_at = parse_timestamp(&created_raw);
                 Ok(WatchRule {
                     id: row.get(0)?,
                     group_name: row.get(1)?,
@@ -302,7 +390,7 @@ impl Storage {
                 msg.text,
                 i64::from(msg.is_poll),
                 options_json,
-                msg.timestamp.to_rfc3339(),
+                format_normalized_timestamp(&msg.timestamp),
             ],
         )?;
         Ok(())
@@ -316,6 +404,7 @@ impl Storage {
     ) -> Result<Vec<StoredMessage>> {
         let conn = self.lock_conn()?;
         let target = group_name.trim().to_lowercase();
+        let since_str = format_normalized_timestamp(&since);
         let mut stmt = conn.prepare(
             "SELECT id, group_jid, group_name, sender, text, is_poll, poll_options_json, timestamp
              FROM messages
@@ -327,13 +416,11 @@ impl Storage {
              ) AND timestamp >= ?2
              ORDER BY timestamp ASC",
         )?;
-        let rows = stmt.query_map(params![target, since.to_rfc3339()], |row| {
+        let rows = stmt.query_map(params![target, since_str], |row| {
             let options_raw: String = row.get(6)?;
             let poll_options: Vec<String> = serde_json::from_str(&options_raw).unwrap_or_default();
             let ts_raw: String = row.get(7)?;
-            let timestamp = DateTime::parse_from_rfc3339(&ts_raw)
-                .map(|d| d.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
+            let timestamp = parse_timestamp(&ts_raw);
             Ok(StoredMessage {
                 id: row.get(0)?,
                 group_jid: row.get(1)?,
@@ -377,7 +464,7 @@ impl Storage {
                 entry.rule_id,
                 entry.group_name,
                 entry.recipient_email,
-                entry.sent_at.to_rfc3339(),
+                format_normalized_timestamp(&entry.sent_at),
                 run_date.format("%Y-%m-%d").to_string(),
                 i64::from(entry.should_notify),
                 i64::from(entry.email_sent),
@@ -400,6 +487,26 @@ impl Storage {
         Ok(count > 0)
     }
 
+    /// Returns the timestamp of the last successful scheduled digest log for `rule_id`,
+    /// if one exists.
+    pub fn last_scheduled_digest_sent_at(&self, rule_id: &str) -> Result<Option<DateTime<Utc>>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT sent_at FROM digest_logs
+             WHERE rule_id = ?1 AND is_scheduled = 1
+             ORDER BY sent_at DESC, rowid DESC
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![rule_id], |row| {
+            let raw: String = row.get(0)?;
+            Ok(parse_timestamp(&raw))
+        })?;
+        match rows.next() {
+            Some(res) => Ok(Some(res?)),
+            None => Ok(None),
+        }
+    }
+
     pub fn list_digest_logs(&self, limit: usize) -> Result<Vec<DigestLogEntry>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
@@ -408,9 +515,7 @@ impl Storage {
         )?;
         let rows = stmt.query_map(params![limit as i64], |row| {
             let sent_raw: String = row.get(4)?;
-            let sent_at = DateTime::parse_from_rfc3339(&sent_raw)
-                .map(|d| d.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
+            let sent_at = parse_timestamp(&sent_raw);
             Ok(DigestLogEntry {
                 id: row.get(0)?,
                 rule_id: row.get(1)?,
@@ -978,6 +1083,246 @@ mod tests {
         assert_eq!(settings.smtp_username, "headless-user");
         assert_eq!(settings.smtp_password, "headless-pass");
         assert_eq!(settings.smtp_from, "headless@host.org");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_normalized_timestamp_format_and_lexicographical_ordering() -> Result<()> {
+        let t1 = DateTime::parse_from_rfc3339("2026-12-19T18:00:00.000Z")?.with_timezone(&Utc);
+        let t2 = DateTime::parse_from_rfc3339("2026-12-19T18:00:00.050Z")?.with_timezone(&Utc);
+        let t3 = DateTime::parse_from_rfc3339("2026-12-19T18:00:01.000Z")?.with_timezone(&Utc);
+
+        let s1 = format_normalized_timestamp(&t1);
+        let s2 = format_normalized_timestamp(&t2);
+        let s3 = format_normalized_timestamp(&t3);
+
+        assert_eq!(s1.len(), 24);
+        assert_eq!(s2.len(), 24);
+        assert_eq!(s3.len(), 24);
+        assert!(s1.ends_with('Z'));
+        assert!(s2.ends_with('Z'));
+        assert!(s3.ends_with('Z'));
+
+        // Lexicographical string comparison must match chronological ordering
+        assert!(s1 < s2);
+        assert!(s2 < s3);
+
+        let store = Storage::open_in_memory()?;
+        store.store_message(&StoredMessage {
+            id: "m-past".into(),
+            group_jid: "group@g.us".into(),
+            group_name: "Test Group".into(),
+            sender: "Alice".into(),
+            text: "earlier message".into(),
+            is_poll: false,
+            poll_options: vec![],
+            timestamp: t1,
+        })?;
+        store.store_message(&StoredMessage {
+            id: "m-exact".into(),
+            group_jid: "group@g.us".into(),
+            group_name: "Test Group".into(),
+            sender: "Bob".into(),
+            text: "exact boundary message".into(),
+            is_poll: false,
+            poll_options: vec![],
+            timestamp: t2,
+        })?;
+        store.store_message(&StoredMessage {
+            id: "m-future".into(),
+            group_jid: "group@g.us".into(),
+            group_name: "Test Group".into(),
+            sender: "Charlie".into(),
+            text: "later message".into(),
+            is_poll: false,
+            poll_options: vec![],
+            timestamp: t3,
+        })?;
+
+        // Querying with since = t2 must return m-exact and m-future, excluding m-past
+        let msgs = store.messages_for_group_since("Test Group", t2)?;
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].id, "m-exact");
+        assert_eq!(msgs[1].id, "m-future");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_last_scheduled_digest_sent_at() -> Result<()> {
+        let store = Storage::open_in_memory()?;
+        let rule_id = "rule-watermark-1";
+
+        // Initially no scheduled run exists
+        assert_eq!(store.last_scheduled_digest_sent_at(rule_id)?, None);
+
+        // Recording a manual digest run (is_scheduled = false) must not set the scheduled watermark
+        let manual_time = Utc::now() - chrono::Duration::hours(5);
+        store.record_digest_log(
+            &DigestLogEntry {
+                id: "log-manual".into(),
+                rule_id: rule_id.into(),
+                group_name: "Test Group".into(),
+                recipient_email: "test@example.com".into(),
+                sent_at: manual_time,
+                should_notify: true,
+                email_sent: true,
+                used_llm: false,
+                estimated_tokens: 0,
+                summary: "manual test run".into(),
+                is_scheduled: false,
+            },
+            manual_time.date_naive(),
+        )?;
+        assert_eq!(store.last_scheduled_digest_sent_at(rule_id)?, None);
+
+        // Recording a scheduled digest run (is_scheduled = true) sets the watermark
+        let scheduled_time_1 = Utc::now() - chrono::Duration::hours(24);
+        store.record_digest_log(
+            &DigestLogEntry {
+                id: "log-sched-1".into(),
+                rule_id: rule_id.into(),
+                group_name: "Test Group".into(),
+                recipient_email: "test@example.com".into(),
+                sent_at: scheduled_time_1,
+                should_notify: true,
+                email_sent: true,
+                used_llm: false,
+                estimated_tokens: 0,
+                summary: "day 1 scheduled run".into(),
+                is_scheduled: true,
+            },
+            scheduled_time_1.date_naive(),
+        )?;
+        let watermark_1 = store
+            .last_scheduled_digest_sent_at(rule_id)?
+            .expect("expected watermark");
+        assert_eq!(
+            watermark_1.timestamp_millis(),
+            scheduled_time_1.timestamp_millis()
+        );
+
+        // Recording a later scheduled run updates the watermark
+        let scheduled_time_2 = Utc::now() - chrono::Duration::hours(1);
+        store.record_digest_log(
+            &DigestLogEntry {
+                id: "log-sched-2".into(),
+                rule_id: rule_id.into(),
+                group_name: "Test Group".into(),
+                recipient_email: "test@example.com".into(),
+                sent_at: scheduled_time_2,
+                should_notify: false,
+                email_sent: false,
+                used_llm: false,
+                estimated_tokens: 0,
+                summary: "day 2 scheduled run (no polls)".into(),
+                is_scheduled: true,
+            },
+            scheduled_time_2.date_naive(),
+        )?;
+        let watermark_2 = store
+            .last_scheduled_digest_sent_at(rule_id)?
+            .expect("expected watermark 2");
+        assert_eq!(
+            watermark_2.timestamp_millis(),
+            scheduled_time_2.timestamp_millis()
+        );
+
+        // Different rule_id returns None
+        assert_eq!(store.last_scheduled_digest_sent_at("other-rule")?, None);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_legacy_timestamp_migration_normalizes_existing_records() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("legacy_timestamps.db");
+
+        // Create legacy DB schema and seed un-normalized timestamps
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(
+                "CREATE TABLE watch_rules (
+                    id TEXT PRIMARY KEY,
+                    group_name TEXT NOT NULL,
+                    recipient_email TEXT NOT NULL,
+                    tracking_description TEXT NOT NULL,
+                    digest_hour INTEGER NOT NULL DEFAULT 21,
+                    digest_minute INTEGER NOT NULL DEFAULT 30,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE messages (
+                    id TEXT PRIMARY KEY,
+                    group_jid TEXT NOT NULL,
+                    group_name TEXT NOT NULL,
+                    sender TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    is_poll INTEGER NOT NULL DEFAULT 0,
+                    poll_options_json TEXT NOT NULL DEFAULT '[]',
+                    timestamp TEXT NOT NULL
+                );
+                CREATE TABLE digest_logs (
+                    id TEXT PRIMARY KEY,
+                    rule_id TEXT NOT NULL,
+                    group_name TEXT NOT NULL,
+                    recipient_email TEXT NOT NULL,
+                    sent_at TEXT NOT NULL,
+                    run_date TEXT NOT NULL,
+                    should_notify INTEGER NOT NULL,
+                    email_sent INTEGER NOT NULL,
+                    used_llm INTEGER NOT NULL,
+                    estimated_tokens INTEGER NOT NULL,
+                    summary TEXT NOT NULL,
+                    is_scheduled INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO messages VALUES (
+                    'm-legacy', 'group@g.us', 'Legacy Group', 'Alice', 'legacy text', 0, '[]', '2026-12-19T18:00:00+00:00'
+                );
+                INSERT INTO digest_logs VALUES (
+                    'log-legacy', 'rule-1', 'Legacy Group', 'test@test.com', '2026-12-18T21:30:00+00:00', '2026-12-18', 1, 1, 0, 0, 'legacy summary', 1
+                );
+                INSERT INTO watch_rules VALUES (
+                    'rule-1', 'Legacy Group', 'test@test.com', 'track polls', 21, 30, 1, '2026-12-10T10:00:00+00:00'
+                );",
+            )?;
+        }
+
+        // Reopening through Storage::open must execute migrate_normalize_timestamps
+        let store = Storage::open(&db_path)?;
+
+        // Verify stored rows are normalized to 24 chars ending in Z
+        let msgs = store.messages_for_group_since(
+            "Legacy Group",
+            DateTime::parse_from_rfc3339("2026-12-19T17:00:00Z")?.with_timezone(&Utc),
+        )?;
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].id, "m-legacy");
+
+        // Verify direct DB values
+        let conn = store.lock_conn()?;
+        let raw_msg_ts: String = conn.query_row(
+            "SELECT timestamp FROM messages WHERE id = 'm-legacy'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(raw_msg_ts, "2026-12-19T18:00:00.000Z");
+
+        let raw_log_ts: String = conn.query_row(
+            "SELECT sent_at FROM digest_logs WHERE id = 'log-legacy'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(raw_log_ts, "2026-12-18T21:30:00.000Z");
+
+        let raw_rule_ts: String = conn.query_row(
+            "SELECT created_at FROM watch_rules WHERE id = 'rule-1'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(raw_rule_ts, "2026-12-10T10:00:00.000Z");
 
         Ok(())
     }
