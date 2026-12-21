@@ -512,6 +512,7 @@ impl DigestPipeline {
 
     /// Background daily scheduler: checks every 60s whether any enabled watch rule
     /// reached its configured local hour:minute and hasn't run yet today.
+    /// Also periodically prunes old messages (older than 7 days) to enforce data minimization.
     /// Exits gracefully when `shutdown_rx` receives `true`.
     pub fn spawn_scheduler(
         &self,
@@ -520,6 +521,7 @@ impl DigestPipeline {
         let pipeline = self.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            let mut last_prune_date: Option<NaiveDate> = None;
             loop {
                 tokio::select! {
                     _ = interval.tick() => {}
@@ -543,9 +545,35 @@ impl DigestPipeline {
                 if let Err(err) = pipeline.run_due_rules(now).await {
                     error!("scheduler failed to evaluate due rules: {err:#}");
                 }
+
+                let today = now.date_naive();
+                if last_prune_date != Some(today) {
+                    match pipeline
+                        .storage
+                        .prune_old_messages(crate::storage::DEFAULT_MESSAGE_RETENTION_DAYS)
+                    {
+                        Ok(pruned) => {
+                            if pruned > 0 {
+                                info!(
+                                    "pruned {pruned} old messages older than {} days",
+                                    crate::storage::DEFAULT_MESSAGE_RETENTION_DAYS
+                                );
+                            }
+                            last_prune_date = Some(today);
+                        }
+                        Err(err) => {
+                            warn!("failed to prune old messages: {err:#}");
+                        }
+                    }
+                }
             }
             info!("scheduler background task finished");
         })
+    }
+
+    /// Prunes messages older than `retention_days` from the underlying storage.
+    pub fn prune_old_messages(&self, retention_days: u32) -> Result<usize> {
+        self.storage.prune_old_messages(retention_days)
     }
 }
 
@@ -1687,6 +1715,33 @@ mod tests {
         assert_eq!(day2_res.filtered.polls.len(), 1);
         assert_eq!(day2_res.filtered.polls[0].question, "¿Almorzamos?");
 
+        Ok(())
+    }
+
+    #[test]
+    fn pipeline_prune_old_messages_delegates_to_storage() -> Result<()> {
+        let storage = Storage::open_in_memory()?;
+        let notifier = Arc::new(CountingNotifier {
+            sent: AtomicUsize::new(0),
+            test_sent: AtomicUsize::new(0),
+        });
+        let pipeline =
+            DigestPipeline::new(storage.clone(), Arc::new(SmartAnalyzer::new()), notifier);
+
+        let now = Utc::now();
+        storage.store_message(&StoredMessage {
+            id: "msg-p1".into(),
+            group_jid: "g@g.us".into(),
+            group_name: "Group".into(),
+            sender: "User".into(),
+            text: "old".into(),
+            is_poll: false,
+            poll_options: vec![],
+            timestamp: now - chrono::Duration::days(10),
+        })?;
+
+        let deleted = pipeline.prune_old_messages(7)?;
+        assert_eq!(deleted, 1);
         Ok(())
     }
 }

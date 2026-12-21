@@ -24,6 +24,9 @@ pub fn parse_timestamp(raw: &str) -> DateTime<Utc> {
         .unwrap_or_else(|_| Utc::now())
 }
 
+/// Default number of days to retain ingested messages before pruning.
+pub const DEFAULT_MESSAGE_RETENTION_DAYS: u32 = 7;
+
 #[derive(Clone)]
 pub struct Storage {
     conn: Arc<Mutex<Connection>>,
@@ -31,12 +34,20 @@ pub struct Storage {
 
 impl Storage {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        if let Some(parent) = path.as_ref().parent()
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent).context("failed to create database directory")?;
         }
         let conn = Connection::open(path).context("failed to open SQLite database")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if path.exists() {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
         Self::init(conn)
     }
 
@@ -50,6 +61,7 @@ impl Storage {
             r#"
             PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
 
             CREATE TABLE IF NOT EXISTS watch_rules (
                 id TEXT PRIMARY KEY,
@@ -79,6 +91,8 @@ impl Storage {
             );
             CREATE INDEX IF NOT EXISTS idx_messages_group_time
                 ON messages(group_name, timestamp);
+            CREATE INDEX IF NOT EXISTS idx_messages_lower_group_time
+                ON messages(LOWER(group_name), timestamp);
 
             CREATE TABLE IF NOT EXISTS digest_logs (
                 id TEXT PRIMARY KEY,
@@ -120,6 +134,11 @@ impl Storage {
             [],
         )
         .context("failed to create idx_digest_logs_rule_scheduled")?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_digest_logs_rule_date ON digest_logs(rule_id, run_date, is_scheduled)",
+            [],
+        )
+        .context("failed to create idx_digest_logs_rule_date")?;
         Self::migrate_app_settings_ntfy_columns(&conn)?;
         Self::migrate_normalize_timestamps(&conn)?;
 
@@ -434,6 +453,19 @@ impl Storage {
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
+    }
+
+    /// Deletes messages with timestamps strictly older than `retention_days` relative to `Utc::now()`.
+    /// Returns the number of pruned rows.
+    pub fn prune_old_messages(&self, retention_days: u32) -> Result<usize> {
+        let conn = self.lock_conn()?;
+        let cutoff = Utc::now() - chrono::Duration::days(i64::from(retention_days));
+        let cutoff_str = format_normalized_timestamp(&cutoff);
+        let deleted = conn.execute(
+            "DELETE FROM messages WHERE timestamp < ?1",
+            params![cutoff_str],
+        )?;
+        Ok(deleted)
     }
 
     /// Checks whether a group name or JID matches any enabled watch rule (case-insensitive).
@@ -1323,6 +1355,139 @@ mod tests {
             |r| r.get(0),
         )?;
         assert_eq!(raw_rule_ts, "2026-12-10T10:00:00.000Z");
+
+        Ok(())
+    }
+
+    #[test]
+    fn prune_old_messages_deletes_old_rows_and_preserves_recent() -> Result<()> {
+        let store = Storage::open_in_memory()?;
+        let now = Utc::now();
+
+        // Old messages: 8 days ago and 14 days ago
+        let old_msg_1 = StoredMessage {
+            id: "msg-old-1".into(),
+            group_jid: "group1@g.us".into(),
+            group_name: "Group 1".into(),
+            sender: "Alice".into(),
+            text: "old message 8d".into(),
+            is_poll: false,
+            poll_options: vec![],
+            timestamp: now - chrono::Duration::days(8),
+        };
+        let old_msg_2 = StoredMessage {
+            id: "msg-old-2".into(),
+            group_jid: "group1@g.us".into(),
+            group_name: "Group 1".into(),
+            sender: "Bob".into(),
+            text: "old message 14d".into(),
+            is_poll: false,
+            poll_options: vec![],
+            timestamp: now - chrono::Duration::days(14),
+        };
+
+        // Recent messages: 2 days ago and 1 hour ago
+        let recent_msg_1 = StoredMessage {
+            id: "msg-recent-1".into(),
+            group_jid: "group1@g.us".into(),
+            group_name: "Group 1".into(),
+            sender: "Charlie".into(),
+            text: "recent message 2d".into(),
+            is_poll: false,
+            poll_options: vec![],
+            timestamp: now - chrono::Duration::days(2),
+        };
+        let recent_msg_2 = StoredMessage {
+            id: "msg-recent-2".into(),
+            group_jid: "group1@g.us".into(),
+            group_name: "Group 1".into(),
+            sender: "Dave".into(),
+            text: "recent message 1h".into(),
+            is_poll: true,
+            poll_options: vec!["opt1".into(), "opt2".into()],
+            timestamp: now - chrono::Duration::hours(1),
+        };
+
+        store.store_message(&old_msg_1)?;
+        store.store_message(&old_msg_2)?;
+        store.store_message(&recent_msg_1)?;
+        store.store_message(&recent_msg_2)?;
+
+        // Pruning with 7 days retention
+        let pruned = store.prune_old_messages(7)?;
+        assert_eq!(pruned, 2, "expected 2 old messages to be pruned");
+
+        // Verify remaining messages
+        let remaining =
+            store.messages_for_group_since("Group 1", now - chrono::Duration::days(30))?;
+        assert_eq!(remaining.len(), 2, "expected exactly 2 messages remaining");
+        let ids: Vec<&str> = remaining.iter().map(|m| m.id.as_str()).collect();
+        assert!(ids.contains(&"msg-recent-1"));
+        assert!(ids.contains(&"msg-recent-2"));
+        assert!(!ids.contains(&"msg-old-1"));
+        assert!(!ids.contains(&"msg-old-2"));
+
+        // Running prune again should delete 0
+        let pruned_again = store.prune_old_messages(7)?;
+        assert_eq!(pruned_again, 0, "subsequent prune should delete 0 messages");
+
+        Ok(())
+    }
+
+    #[test]
+    fn verify_indexes_and_busy_timeout_configured() -> Result<()> {
+        let store = Storage::open_in_memory()?;
+        let conn = store.lock_conn()?;
+
+        // Verify busy_timeout is set to 5000ms
+        let timeout: i64 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+        assert_eq!(timeout, 5000, "busy_timeout should be 5000ms");
+
+        // Verify expression and composite indexes
+        let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type='index'")?;
+        let indexes: Vec<String> = stmt
+            .query_map([], |row| row.get(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        assert!(
+            indexes.contains(&"idx_messages_lower_group_time".to_string()),
+            "idx_messages_lower_group_time index must exist, found: {indexes:?}"
+        );
+        assert!(
+            indexes.contains(&"idx_digest_logs_rule_date".to_string()),
+            "idx_digest_logs_rule_date index must exist, found: {indexes:?}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn storage_open_enforces_0600_file_permissions_on_unix() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("digest.db");
+
+        // Verify opening creates the database with 0600 mode
+        let _store = Storage::open(&db_path)?;
+        let meta = std::fs::metadata(&db_path)?;
+        let mode = meta.permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "digest.db file permissions should be 0600 (owner read/write only), got {mode:o}"
+        );
+
+        // Verify reopening an existing file with relaxed permissions hardens it back to 0600
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644))?;
+        let _store2 = Storage::open(&db_path)?;
+        let meta2 = std::fs::metadata(&db_path)?;
+        let mode2 = meta2.permissions().mode() & 0o777;
+        assert_eq!(
+            mode2, 0o600,
+            "reopening digest.db should harden permissions back to 0600, got {mode2:o}"
+        );
 
         Ok(())
     }
