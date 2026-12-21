@@ -104,7 +104,23 @@ impl WhatsAppBridge {
                 let db_str = session_db_path.to_string_lossy().to_string();
 
                 let backend = match SqliteStore::open(&db_str).await {
-                    Ok(b) => b,
+                    Ok(b) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            if tokio::fs::try_exists(&session_db_path)
+                                .await
+                                .unwrap_or(false)
+                            {
+                                let _ = tokio::fs::set_permissions(
+                                    &session_db_path,
+                                    std::fs::Permissions::from_mode(0o600),
+                                )
+                                .await;
+                            }
+                        }
+                        b
+                    }
                     Err(err) => {
                         error!("failed to open WhatsApp session store: {err:#}");
                         let _ = status_tx.send(ConnectionStatus::Error {

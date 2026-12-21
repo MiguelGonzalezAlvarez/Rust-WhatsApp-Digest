@@ -66,9 +66,29 @@ fn main() -> Result<()> {
             .join("rust-whatsapp-digest")
     });
     std::fs::create_dir_all(&data_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(&data_dir)
+            && meta.is_dir()
+        {
+            let _ = std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
 
     let app_db = data_dir.join("digest.db");
     let wa_session_db = data_dir.join("whatsapp_session.db");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if app_db.exists() {
+            let _ = std::fs::set_permissions(&app_db, std::fs::Permissions::from_mode(0o600));
+        }
+        if wa_session_db.exists() {
+            let _ =
+                std::fs::set_permissions(&wa_session_db, std::fs::Permissions::from_mode(0o600));
+        }
+    }
 
     let storage = Storage::open(&app_db)?;
     let autostart = Arc::new(OsAutostartManager::new(

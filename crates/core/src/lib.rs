@@ -14,5 +14,5 @@ pub use pipeline::{
     DigestPipeline, DigestRunResult, RuleRetryState, ScheduledRuleRunResult, ScheduledRuleStatus,
     calculate_retry_delay, is_permanent_error,
 };
-pub use storage::Storage;
+pub use storage::{DEFAULT_MESSAGE_RETENTION_DAYS, Storage};
 pub use whatsapp::WhatsAppBridge;
