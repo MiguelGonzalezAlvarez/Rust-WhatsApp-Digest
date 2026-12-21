@@ -108,11 +108,15 @@ impl WhatsAppBridge {
                         #[cfg(unix)]
                         {
                             use std::os::unix::fs::PermissionsExt;
-                            if session_db_path.exists() {
-                                let _ = std::fs::set_permissions(
+                            if tokio::fs::try_exists(&session_db_path)
+                                .await
+                                .unwrap_or(false)
+                            {
+                                let _ = tokio::fs::set_permissions(
                                     &session_db_path,
                                     std::fs::Permissions::from_mode(0o600),
-                                );
+                                )
+                                .await;
                             }
                         }
                         b
