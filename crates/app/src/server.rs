@@ -4,12 +4,13 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use whatsapp_digest_core::{
     AppSettings, ConnectionStatus, DigestPipeline, KnownGroup, LlmProviderKind, NewWatchRule,
-    NotificationChannel, PublicSettings, Storage, WhatsAppBridge, default_ntfy_server_url,
+    NotificationChannel, PublicSettings, Storage, UpdateWatchRule, WhatsAppBridge,
+    default_ntfy_server_url,
 };
 
 use crate::autostart::{AutostartManager, AutostartStatus};
@@ -128,7 +129,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(index_page))
         .route("/api/status", get(get_status))
         .route("/api/rules", get(list_rules).post(create_rule))
-        .route("/api/rules/{id}", delete(delete_rule))
+        .route("/api/rules/{id}", put(update_rule).delete(delete_rule))
+        .route("/api/rules/{id}/toggle", post(toggle_rule))
         .route("/api/rules/{id}/run", post(run_rule))
         .route("/api/rules/{id}/simulate", post(simulate_rule))
         .route("/api/settings", get(get_settings).put(update_settings))
@@ -489,11 +491,13 @@ async fn list_rules(
     state.storage.list_rules().map(Json).map_err(internal_error)
 }
 
-async fn create_rule(
-    State(state): State<AppState>,
-    Json(payload): Json<NewWatchRule>,
-) -> Result<(StatusCode, Json<whatsapp_digest_core::WatchRule>), (StatusCode, Json<ApiError>)> {
-    if payload.group_name.trim().is_empty() || payload.tracking_description.trim().is_empty() {
+fn validate_rule_input(
+    group_name: &str,
+    tracking_description: &str,
+    recipient_email: &str,
+    storage: &Storage,
+) -> Result<(), (StatusCode, Json<ApiError>)> {
+    if group_name.trim().is_empty() || tracking_description.trim().is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(ApiError {
@@ -502,12 +506,12 @@ async fn create_rule(
         ));
     }
 
-    let settings = state.storage.get_settings().map_err(internal_error)?;
+    let settings = storage.get_settings().map_err(internal_error)?;
     let requires_email = matches!(
         settings.notification_channel,
         NotificationChannel::Email | NotificationChannel::Both
     );
-    if requires_email && payload.recipient_email.trim().is_empty() {
+    if requires_email && recipient_email.trim().is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(ApiError {
@@ -515,9 +519,78 @@ async fn create_rule(
             }),
         ));
     }
+    Ok(())
+}
+
+async fn create_rule(
+    State(state): State<AppState>,
+    Json(payload): Json<NewWatchRule>,
+) -> Result<(StatusCode, Json<whatsapp_digest_core::WatchRule>), (StatusCode, Json<ApiError>)> {
+    validate_rule_input(
+        &payload.group_name,
+        &payload.tracking_description,
+        &payload.recipient_email,
+        &state.storage,
+    )?;
 
     let rule = state.storage.add_rule(payload).map_err(internal_error)?;
     Ok((StatusCode::CREATED, Json(rule)))
+}
+
+async fn update_rule(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(payload): Json<UpdateWatchRule>,
+) -> Result<Json<whatsapp_digest_core::WatchRule>, (StatusCode, Json<ApiError>)> {
+    validate_rule_input(
+        &payload.group_name,
+        &payload.tracking_description,
+        &payload.recipient_email,
+        &state.storage,
+    )?;
+
+    match state.storage.update_rule(&id, payload) {
+        Ok(Some(rule)) => Ok(Json(rule)),
+        Ok(None) => Err((
+            StatusCode::NOT_FOUND,
+            Json(ApiError {
+                error: "Regla no encontrada".to_string(),
+            }),
+        )),
+        Err(err) => Err(internal_error(err)),
+    }
+}
+
+async fn toggle_rule(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<whatsapp_digest_core::WatchRule>, (StatusCode, Json<ApiError>)> {
+    let rule = state.storage.get_rule(&id).map_err(internal_error)?;
+    let Some(rule) = rule else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(ApiError {
+                error: "Regla no encontrada".to_string(),
+            }),
+        ));
+    };
+
+    let new_enabled = !rule.enabled;
+    state
+        .storage
+        .set_rule_enabled(&id, new_enabled)
+        .map_err(internal_error)?;
+
+    let updated = state.storage.get_rule(&id).map_err(internal_error)?;
+    match updated {
+        Some(r) => Ok(Json(r)),
+        None => Err((
+            StatusCode::NOT_FOUND,
+            Json(ApiError {
+                error: "Regla no encontrada".to_string(),
+            }),
+        )),
+    }
 }
 
 async fn delete_rule(
@@ -903,6 +976,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn index_page_contains_rule_controls() {
+        let (app, _notifier) = test_app();
+        let res = app
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let html = read_body_string(res).await;
+        assert!(html.contains("data-action=\"toggle\""));
+        assert!(html.contains("data-action=\"edit\""));
+        assert!(html.contains("data-action=\"dry-run\""));
+        assert!(html.contains("data-action=\"delete\""));
+        assert!(html.contains("rule-edit-form"));
+        assert!(html.contains("rules-toast"));
+    }
+
+    #[tokio::test]
     async fn rules_crud_and_simulate_without_email() {
         let (app, notifier) = test_app();
 
@@ -1017,6 +1107,198 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(del_missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn rules_update_and_toggle() {
+        let (app, _notifier) = test_app();
+
+        // Create initial rule
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/rules")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "group_name": "Grupo Inicial",
+                            "recipient_email": "init@example.com",
+                            "tracking_description": "Cenas",
+                            "digest_hour": 21,
+                            "digest_minute": 30
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+        let created: Value = serde_json::from_str(&read_body_string(create_res).await).unwrap();
+        let rule_id = created["id"].as_str().unwrap().to_string();
+        assert_eq!(created["enabled"], true);
+
+        // Toggle rule enabled status
+        let toggle_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/rules/{rule_id}/toggle"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(toggle_res.status(), StatusCode::OK);
+        let toggled: Value = serde_json::from_str(&read_body_string(toggle_res).await).unwrap();
+        assert_eq!(toggled["enabled"], false);
+
+        // Toggle back to enabled
+        let toggle_back = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/rules/{rule_id}/toggle"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(toggle_back.status(), StatusCode::OK);
+        let toggled_back: Value =
+            serde_json::from_str(&read_body_string(toggle_back).await).unwrap();
+        assert_eq!(toggled_back["enabled"], true);
+
+        // PUT update rule
+        let update_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/rules/{rule_id}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "group_name": "Grupo Modificado",
+                            "recipient_email": "updated@example.com",
+                            "tracking_description": "Quedadas y viajes",
+                            "digest_hour": 22,
+                            "digest_minute": 15,
+                            "enabled": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(update_res.status(), StatusCode::OK);
+        let updated: Value = serde_json::from_str(&read_body_string(update_res).await).unwrap();
+        assert_eq!(updated["group_name"], "Grupo Modificado");
+        assert_eq!(updated["recipient_email"], "updated@example.com");
+        assert_eq!(updated["tracking_description"], "Quedadas y viajes");
+        assert_eq!(updated["digest_hour"], 22);
+        assert_eq!(updated["digest_minute"], 15);
+        assert_eq!(updated["enabled"], false);
+
+        let put_rule_status = |target_id: &str, body: Value| {
+            let app = app.clone();
+            let uri = format!("/api/rules/{target_id}");
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .method(Method::PUT)
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+
+        // PUT reject empty group_name
+        assert_eq!(
+            put_rule_status(
+                &rule_id,
+                json!({ "group_name": "   ", "tracking_description": "Quedadas" })
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+
+        // PUT reject empty tracking_description
+        assert_eq!(
+            put_rule_status(
+                &rule_id,
+                json!({ "group_name": "Grupo", "tracking_description": "  \n " })
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+
+        // PUT reject empty recipient_email when channel is Email
+        assert_eq!(
+            put_rule_status(
+                &rule_id,
+                json!({
+                    "group_name": "Grupo",
+                    "recipient_email": "   ",
+                    "tracking_description": "Desc"
+                })
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+
+        // PUT on non-existent rule returns 404
+        assert_eq!(
+            put_rule_status(
+                "non-existent-rule-id",
+                json!({
+                    "group_name": "Grupo",
+                    "recipient_email": "updated@example.com",
+                    "tracking_description": "Desc"
+                })
+            )
+            .await,
+            StatusCode::NOT_FOUND
+        );
+
+        // Dry-run 24h preview returns 200 with dry_run: true
+        let run_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/rules/{rule_id}/run?dry_run=true"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_res.status(), StatusCode::OK);
+        let run_body: Value = serde_json::from_str(&read_body_string(run_res).await).unwrap();
+        assert_eq!(run_body["dry_run"], true);
+
+        // Toggle on non-existent rule returns 404
+        let toggle_not_found = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/rules/non-existent-rule-id/toggle")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(toggle_not_found.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

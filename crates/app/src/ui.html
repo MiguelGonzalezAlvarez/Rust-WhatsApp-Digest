@@ -339,6 +339,7 @@
             <h2><span class="step-tag">Paso 4</span> Grupos vigilados y pruebas rápidas</h2>
           </div>
           <p class="hint">Prueba el flujo completo al instante simulando una encuesta nativa (0 tokens) o lanza un repaso real de las últimas 24 horas.</p>
+          <div id="rules-toast" class="toast" role="status" aria-live="polite"></div>
           <div id="rules-list"><p class="meta">Cargando grupos...</p></div>
           <div id="run-result" class="result-box" role="status" aria-live="polite"></div>
         </div>
@@ -733,17 +734,65 @@
           ? `Correo: ${escapeHtml(r.recipient_email)}`
           : 'Destino: Push ntfy.sh';
         return `
-        <div class="rule-item">
+        <div class="rule-item" id="rule-card-${escapeHtml(r.id)}">
           <div class="rule-head">
-            <strong>${escapeHtml(r.group_name)}</strong>
-            <button type="button" class="danger" data-action="delete" data-id="${escapeHtml(r.id)}">Eliminar</button>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong>${escapeHtml(r.group_name)}</strong>
+              ${r.enabled
+                ? '<span class="badge ok" style="padding:2px 8px;font-size:0.75rem;">Activa</span>'
+                : '<span class="badge warn" style="padding:2px 8px;font-size:0.75rem;">Pausada</span>'}
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="secondary" data-action="toggle" data-id="${escapeHtml(r.id)}" style="margin-top:0;padding:5px 10px;font-size:0.78rem;">
+                ${r.enabled ? 'Pausar' : 'Reanudar'}
+              </button>
+              <button type="button" class="secondary" data-action="edit" data-id="${escapeHtml(r.id)}" style="margin-top:0;padding:5px 10px;font-size:0.78rem;">
+                Editar
+              </button>
+              <button type="button" class="danger" data-action="delete" data-id="${escapeHtml(r.id)}">Eliminar</button>
+            </div>
           </div>
           <div class="meta">${destLabel} · Repaso diario: ${String(r.digest_hour).padStart(2,'0')}:${String(r.digest_minute).padStart(2,'0')}</div>
           <div class="meta">Criterio: ${escapeHtml(r.tracking_description)}</div>
           <div class="actions">
             <button type="button" class="secondary" data-action="sim-preview" data-id="${escapeHtml(r.id)}">Simular encuesta (solo vista)</button>
             <button type="button" class="info" data-action="sim-email" data-id="${escapeHtml(r.id)}">Simular encuesta y enviar alerta real</button>
+            <button type="button" class="secondary" data-action="dry-run" data-id="${escapeHtml(r.id)}">Vista previa 24h (sin enviar)</button>
             <button type="button" data-action="live-run" data-id="${escapeHtml(r.id)}">Ejecutar repaso de últimas 24h</button>
+          </div>
+
+          <div id="rule-edit-${escapeHtml(r.id)}" class="hidden" style="margin-top:14px;padding-top:14px;border-top:1px solid var(--border);">
+            <form class="rule-edit-form" data-id="${escapeHtml(r.id)}">
+              <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px;">
+                <div>
+                  <label style="font-size:0.8rem;">Nombre del grupo</label>
+                  <input type="text" name="group_name" value="${escapeHtml(r.group_name)}" required style="width:100%;font-size:0.85rem;" />
+                </div>
+                <div>
+                  <label style="font-size:0.8rem;">Correo destino (opcional para push)</label>
+                  <input type="email" name="recipient_email" value="${escapeHtml(r.recipient_email || '')}" placeholder="tu@gmail.com" style="width:100%;font-size:0.85rem;" />
+                </div>
+                <div>
+                  <label style="font-size:0.8rem;">Hora del repaso diario</label>
+                  <input type="time" name="digest_time" value="${String(r.digest_hour).padStart(2,'0')}:${String(r.digest_minute).padStart(2,'0')}" required style="width:100%;font-size:0.85rem;" />
+                </div>
+              </div>
+              <div style="margin-top:10px;">
+                <label style="font-size:0.8rem;">¿Qué quieres que detecte?</label>
+                <textarea name="tracking_description" required style="width:100%;font-size:0.85rem;min-height:55px;">${escapeHtml(r.tracking_description)}</textarea>
+              </div>
+              <div style="margin-top:8px;display:flex;align-items:center;gap:8px;">
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:0.84rem;color:var(--text);">
+                  <input type="checkbox" name="enabled" ${r.enabled ? 'checked' : ''} style="accent-color:var(--primary);width:auto;margin:0;" />
+                  <span>Regla activa</span>
+                </label>
+              </div>
+              <div style="display:flex;gap:8px;margin-top:10px;">
+                <button type="submit" style="margin-top:0;padding:6px 14px;font-size:0.82rem;">Guardar cambios</button>
+                <button type="button" class="secondary" data-action="cancel-edit" data-id="${escapeHtml(r.id)}" style="margin-top:0;padding:6px 14px;font-size:0.82rem;">Cancelar</button>
+              </div>
+              <div id="rule-edit-toast-${escapeHtml(r.id)}" class="toast" role="status" aria-live="polite"></div>
+            </form>
           </div>
         </div>
       `;
@@ -766,10 +815,22 @@
       if (!btn) return;
       const id = btn.dataset.id;
       const action = btn.dataset.action;
-      if (action === 'delete') deleteRule(id);
+      if (action === 'delete') deleteRule(id, btn);
+      if (action === 'toggle') toggleRule(id, btn);
+      if (action === 'edit') toggleEditRule(id);
+      if (action === 'cancel-edit') toggleEditRule(id, false);
       if (action === 'sim-preview') simulateRule(id, false, btn);
       if (action === 'sim-email') simulateRule(id, true, btn);
+      if (action === 'dry-run') runRule(id, true, btn);
       if (action === 'live-run') runRule(id, false, btn);
+    });
+
+    document.getElementById('rules-list').addEventListener('submit', async (e) => {
+      const form = e.target.closest('.rule-edit-form');
+      if (!form) return;
+      e.preventDefault();
+      const id = form.dataset.id;
+      await saveRuleEdit(id, form);
     });
 
     document.getElementById('llm-provider').addEventListener('change', updateLlmVisibility);
@@ -1109,9 +1170,101 @@
       }
     });
 
-    async function deleteRule(id) {
-      await fetch(`/api/rules/${encodeURIComponent(id)}`, { method: 'DELETE' });
-      refreshRules();
+    function toggleEditRule(id, forceOpen) {
+      const editBox = document.getElementById(`rule-edit-${id}`);
+      if (!editBox) return;
+      if (forceOpen === false) {
+        editBox.classList.add('hidden');
+      } else if (forceOpen === true) {
+        editBox.classList.remove('hidden');
+      } else {
+        editBox.classList.toggle('hidden');
+      }
+    }
+
+    async function toggleRule(id, btn) {
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch(`/api/rules/${encodeURIComponent(id)}/toggle`, { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setToast('rules-toast', data.error || 'Error al cambiar estado de la regla.', true);
+          return;
+        }
+        setToast('rules-toast', data.enabled ? 'Regla reanudada.' : 'Regla pausada.');
+        refreshRules();
+      } catch (e) {
+        setToast('rules-toast', 'Error de red al cambiar estado de la regla.', true);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function saveRuleEdit(id, form) {
+      const submitBtn = form.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = true;
+      const toastId = `rule-edit-toast-${id}`;
+      setToast(toastId, 'Guardando cambios...');
+
+      const groupName = form.group_name.value.trim();
+      const recipientEmail = form.recipient_email.value.trim();
+      const trackingDesc = form.tracking_description.value.trim();
+      const timeVal = form.digest_time.value || '21:30';
+      const [h, m] = timeVal.split(':').map(Number);
+      const enabled = form.enabled.checked;
+
+      if (!groupName || !trackingDesc) {
+        setToast(toastId, 'El nombre del grupo y la descripción no pueden estar vacíos.', true);
+        if (submitBtn) submitBtn.disabled = false;
+        return;
+      }
+
+      try {
+        const res = await fetch(`/api/rules/${encodeURIComponent(id)}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            group_name: groupName,
+            recipient_email: recipientEmail,
+            tracking_description: trackingDesc,
+            digest_hour: isNaN(h) ? 21 : h,
+            digest_minute: isNaN(m) ? 30 : m,
+            enabled: enabled
+          })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setToast(toastId, data.error || 'Error al actualizar la regla.', true);
+          return;
+        }
+        setToast('rules-toast', 'Regla actualizada correctamente.');
+        refreshRules();
+      } catch (e) {
+        setToast(toastId, 'Error de red al actualizar la regla.', true);
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
+      }
+    }
+
+    async function deleteRule(id, btn) {
+      if (!confirm('¿Estás seguro de que quieres eliminar esta regla de seguimiento?')) {
+        return;
+      }
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch(`/api/rules/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          setToast('rules-toast', data.error || 'Error al eliminar la regla.', true);
+          return;
+        }
+        setToast('rules-toast', 'Regla eliminada.');
+        refreshRules();
+      } catch (e) {
+        setToast('rules-toast', 'Error de red al eliminar la regla.', true);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
     }
 
     async function simulateRule(id, sendEmail, btn) {
