@@ -348,27 +348,23 @@ impl Storage {
         if affected == 0 {
             return Ok(None);
         }
-        conn.query_row(
-            "SELECT id, group_name, recipient_email, tracking_description, digest_hour, digest_minute, enabled, created_at
-             FROM watch_rules WHERE id = ?1",
-            params![id],
-            |row| {
-                let created_raw: String = row.get(7)?;
-                let created_at = parse_timestamp(&created_raw);
-                Ok(WatchRule {
-                    id: row.get(0)?,
-                    group_name: row.get(1)?,
-                    recipient_email: row.get(2)?,
-                    tracking_description: row.get(3)?,
-                    digest_hour: row.get::<_, i64>(4)? as u8,
-                    digest_minute: row.get::<_, i64>(5)? as u8,
-                    enabled: row.get::<_, i64>(6)? != 0,
-                    created_at,
-                })
-            },
-        )
-        .optional()
-        .map_err(Into::into)
+        drop(conn);
+        self.get_rule(id)
+    }
+
+    fn row_to_watch_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchRule> {
+        let created_raw: String = row.get(7)?;
+        let created_at = parse_timestamp(&created_raw);
+        Ok(WatchRule {
+            id: row.get(0)?,
+            group_name: row.get(1)?,
+            recipient_email: row.get(2)?,
+            tracking_description: row.get(3)?,
+            digest_hour: row.get::<_, i64>(4)? as u8,
+            digest_minute: row.get::<_, i64>(5)? as u8,
+            enabled: row.get::<_, i64>(6)? != 0,
+            created_at,
+        })
     }
 
     pub fn list_rules(&self) -> Result<Vec<WatchRule>> {
@@ -377,20 +373,7 @@ impl Storage {
             "SELECT id, group_name, recipient_email, tracking_description, digest_hour, digest_minute, enabled, created_at
              FROM watch_rules ORDER BY created_at DESC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            let created_raw: String = row.get(7)?;
-            let created_at = parse_timestamp(&created_raw);
-            Ok(WatchRule {
-                id: row.get(0)?,
-                group_name: row.get(1)?,
-                recipient_email: row.get(2)?,
-                tracking_description: row.get(3)?,
-                digest_hour: row.get::<_, i64>(4)? as u8,
-                digest_minute: row.get::<_, i64>(5)? as u8,
-                enabled: row.get::<_, i64>(6)? != 0,
-                created_at,
-            })
-        })?;
+        let rows = stmt.query_map([], Self::row_to_watch_rule)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
     }
@@ -401,20 +384,7 @@ impl Storage {
             "SELECT id, group_name, recipient_email, tracking_description, digest_hour, digest_minute, enabled, created_at
              FROM watch_rules WHERE id = ?1",
             params![id],
-            |row| {
-                let created_raw: String = row.get(7)?;
-                let created_at = parse_timestamp(&created_raw);
-                Ok(WatchRule {
-                    id: row.get(0)?,
-                    group_name: row.get(1)?,
-                    recipient_email: row.get(2)?,
-                    tracking_description: row.get(3)?,
-                    digest_hour: row.get::<_, i64>(4)? as u8,
-                    digest_minute: row.get::<_, i64>(5)? as u8,
-                    enabled: row.get::<_, i64>(6)? != 0,
-                    created_at,
-                })
-            },
+            Self::row_to_watch_rule,
         )
         .optional()
         .map_err(Into::into)
@@ -907,31 +877,19 @@ mod tests {
         );
 
         // Empty validation in update_rule
-        let empty_group = store.update_rule(
-            &rule.id,
-            UpdateWatchRule {
-                group_name: "  ".into(),
-                recipient_email: "new@example.com".into(),
-                tracking_description: "new desc".into(),
-                digest_hour: 22,
-                digest_minute: 45,
-                enabled: true,
-            },
-        );
-        assert!(empty_group.is_err());
-
-        let empty_desc = store.update_rule(
-            &rule.id,
-            UpdateWatchRule {
-                group_name: "Updated Group".into(),
-                recipient_email: "new@example.com".into(),
-                tracking_description: "".into(),
-                digest_hour: 22,
-                digest_minute: 45,
-                enabled: true,
-            },
-        );
-        assert!(empty_desc.is_err());
+        let mut test_input = UpdateWatchRule {
+            group_name: "Group".into(),
+            recipient_email: "new@example.com".into(),
+            tracking_description: "desc".into(),
+            digest_hour: 22,
+            digest_minute: 45,
+            enabled: true,
+        };
+        test_input.group_name = "  ".into();
+        assert!(store.update_rule(&rule.id, test_input.clone()).is_err());
+        test_input.group_name = "Group".into();
+        test_input.tracking_description = "".into();
+        assert!(store.update_rule(&rule.id, test_input).is_err());
 
         // Unknown id returns None
         let not_found = store.update_rule(

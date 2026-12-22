@@ -491,11 +491,13 @@ async fn list_rules(
     state.storage.list_rules().map(Json).map_err(internal_error)
 }
 
-async fn create_rule(
-    State(state): State<AppState>,
-    Json(payload): Json<NewWatchRule>,
-) -> Result<(StatusCode, Json<whatsapp_digest_core::WatchRule>), (StatusCode, Json<ApiError>)> {
-    if payload.group_name.trim().is_empty() || payload.tracking_description.trim().is_empty() {
+fn validate_rule_input(
+    group_name: &str,
+    tracking_description: &str,
+    recipient_email: &str,
+    storage: &Storage,
+) -> Result<(), (StatusCode, Json<ApiError>)> {
+    if group_name.trim().is_empty() || tracking_description.trim().is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(ApiError {
@@ -504,12 +506,12 @@ async fn create_rule(
         ));
     }
 
-    let settings = state.storage.get_settings().map_err(internal_error)?;
+    let settings = storage.get_settings().map_err(internal_error)?;
     let requires_email = matches!(
         settings.notification_channel,
         NotificationChannel::Email | NotificationChannel::Both
     );
-    if requires_email && payload.recipient_email.trim().is_empty() {
+    if requires_email && recipient_email.trim().is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(ApiError {
@@ -517,6 +519,19 @@ async fn create_rule(
             }),
         ));
     }
+    Ok(())
+}
+
+async fn create_rule(
+    State(state): State<AppState>,
+    Json(payload): Json<NewWatchRule>,
+) -> Result<(StatusCode, Json<whatsapp_digest_core::WatchRule>), (StatusCode, Json<ApiError>)> {
+    validate_rule_input(
+        &payload.group_name,
+        &payload.tracking_description,
+        &payload.recipient_email,
+        &state.storage,
+    )?;
 
     let rule = state.storage.add_rule(payload).map_err(internal_error)?;
     Ok((StatusCode::CREATED, Json(rule)))
@@ -527,28 +542,12 @@ async fn update_rule(
     Path(id): Path<String>,
     Json(payload): Json<UpdateWatchRule>,
 ) -> Result<Json<whatsapp_digest_core::WatchRule>, (StatusCode, Json<ApiError>)> {
-    if payload.group_name.trim().is_empty() || payload.tracking_description.trim().is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ApiError {
-                error: "Debes completar el nombre del grupo y qué quieres detectar.".to_string(),
-            }),
-        ));
-    }
-
-    let settings = state.storage.get_settings().map_err(internal_error)?;
-    let requires_email = matches!(
-        settings.notification_channel,
-        NotificationChannel::Email | NotificationChannel::Both
-    );
-    if requires_email && payload.recipient_email.trim().is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ApiError {
-                error: "Debes indicar un correo destino cuando el canal incluye Email.".to_string(),
-            }),
-        ));
-    }
+    validate_rule_input(
+        &payload.group_name,
+        &payload.tracking_description,
+        &payload.recipient_email,
+        &state.storage,
+    )?;
 
     match state.storage.update_rule(&id, payload) {
         Ok(Some(rule)) => Ok(Json(rule)),
@@ -1206,105 +1205,71 @@ mod tests {
         assert_eq!(updated["digest_minute"], 15);
         assert_eq!(updated["enabled"], false);
 
+        let put_rule_status = |target_id: &str, body: Value| {
+            let app = app.clone();
+            let uri = format!("/api/rules/{target_id}");
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .method(Method::PUT)
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+
         // PUT reject empty group_name
-        let bad_group = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::PUT)
-                    .uri(format!("/api/rules/{rule_id}"))
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({
-                            "group_name": "   ",
-                            "recipient_email": "updated@example.com",
-                            "tracking_description": "Quedadas",
-                            "digest_hour": 22,
-                            "digest_minute": 15,
-                            "enabled": true
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
+        assert_eq!(
+            put_rule_status(
+                &rule_id,
+                json!({ "group_name": "   ", "tracking_description": "Quedadas" })
             )
-            .await
-            .unwrap();
-        assert_eq!(bad_group.status(), StatusCode::BAD_REQUEST);
+            .await,
+            StatusCode::BAD_REQUEST
+        );
 
         // PUT reject empty tracking_description
-        let bad_desc = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::PUT)
-                    .uri(format!("/api/rules/{rule_id}"))
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({
-                            "group_name": "Grupo",
-                            "recipient_email": "updated@example.com",
-                            "tracking_description": "  \n ",
-                            "digest_hour": 22,
-                            "digest_minute": 15,
-                            "enabled": true
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
+        assert_eq!(
+            put_rule_status(
+                &rule_id,
+                json!({ "group_name": "Grupo", "tracking_description": "  \n " })
             )
-            .await
-            .unwrap();
-        assert_eq!(bad_desc.status(), StatusCode::BAD_REQUEST);
+            .await,
+            StatusCode::BAD_REQUEST
+        );
 
         // PUT reject empty recipient_email when channel is Email
-        let bad_email = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::PUT)
-                    .uri(format!("/api/rules/{rule_id}"))
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({
-                            "group_name": "Grupo",
-                            "recipient_email": "   ",
-                            "tracking_description": "Desc",
-                            "digest_hour": 22,
-                            "digest_minute": 15,
-                            "enabled": true
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
+        assert_eq!(
+            put_rule_status(
+                &rule_id,
+                json!({
+                    "group_name": "Grupo",
+                    "recipient_email": "   ",
+                    "tracking_description": "Desc"
+                })
             )
-            .await
-            .unwrap();
-        assert_eq!(bad_email.status(), StatusCode::BAD_REQUEST);
+            .await,
+            StatusCode::BAD_REQUEST
+        );
 
         // PUT on non-existent rule returns 404
-        let not_found = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::PUT)
-                    .uri("/api/rules/non-existent-rule-id")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({
-                            "group_name": "Grupo",
-                            "recipient_email": "updated@example.com",
-                            "tracking_description": "Desc",
-                            "digest_hour": 22,
-                            "digest_minute": 15,
-                            "enabled": true
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
+        assert_eq!(
+            put_rule_status(
+                "non-existent-rule-id",
+                json!({
+                    "group_name": "Grupo",
+                    "recipient_email": "updated@example.com",
+                    "tracking_description": "Desc"
+                })
             )
-            .await
-            .unwrap();
-        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+            .await,
+            StatusCode::NOT_FOUND
+        );
 
         // Dry-run 24h preview returns 200 with dry_run: true
         let run_res = app
