@@ -34,6 +34,24 @@ fn default_digest_minute() -> u8 {
     30
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateWatchRule {
+    pub group_name: String,
+    #[serde(default)]
+    pub recipient_email: String,
+    pub tracking_description: String,
+    #[serde(default = "default_digest_hour")]
+    pub digest_hour: u8,
+    #[serde(default = "default_digest_minute")]
+    pub digest_minute: u8,
+    #[serde(default = "default_rule_enabled")]
+    pub enabled: bool,
+}
+
+fn default_rule_enabled() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredMessage {
     pub id: String,

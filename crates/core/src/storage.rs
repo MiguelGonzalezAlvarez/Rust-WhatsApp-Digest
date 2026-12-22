@@ -1,14 +1,14 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 use crate::models::{
     AppSettings, DigestLogEntry, KnownGroup, LlmProviderKind, NewWatchRule, NotificationChannel,
-    StoredMessage, WatchRule, default_ntfy_server_url, generate_ntfy_topic,
+    StoredMessage, UpdateWatchRule, WatchRule, default_ntfy_server_url, generate_ntfy_topic,
 };
 
 /// Formats a UTC timestamp into canonical ISO 8601 / RFC 3339 with millisecond precision and 'Z'.
@@ -275,11 +275,16 @@ impl Storage {
     }
 
     pub fn add_rule(&self, input: NewWatchRule) -> Result<WatchRule> {
+        let group_name = input.group_name.trim();
+        let tracking_description = input.tracking_description.trim();
+        if group_name.is_empty() || tracking_description.is_empty() {
+            bail!("group_name and tracking_description cannot be empty");
+        }
         let rule = WatchRule {
             id: Uuid::new_v4().to_string(),
-            group_name: input.group_name.trim().to_string(),
+            group_name: group_name.to_string(),
             recipient_email: input.recipient_email.trim().to_string(),
-            tracking_description: input.tracking_description.trim().to_string(),
+            tracking_description: tracking_description.to_string(),
             digest_hour: input.digest_hour.min(23),
             digest_minute: input.digest_minute.min(59),
             enabled: true,
@@ -303,6 +308,67 @@ impl Storage {
             ],
         )?;
         Ok(rule)
+    }
+
+    pub fn set_rule_enabled(&self, id: &str, enabled: bool) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            "UPDATE watch_rules SET enabled = ?1 WHERE id = ?2",
+            params![i64::from(enabled), id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn update_rule(&self, id: &str, input: UpdateWatchRule) -> Result<Option<WatchRule>> {
+        let group_name = input.group_name.trim();
+        let tracking_description = input.tracking_description.trim();
+        if group_name.is_empty() || tracking_description.is_empty() {
+            bail!("group_name and tracking_description cannot be empty");
+        }
+        let recipient_email = input.recipient_email.trim();
+        let digest_hour = input.digest_hour.min(23);
+        let digest_minute = input.digest_minute.min(59);
+
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            "UPDATE watch_rules
+             SET group_name = ?1, recipient_email = ?2, tracking_description = ?3,
+                 digest_hour = ?4, digest_minute = ?5, enabled = ?6
+             WHERE id = ?7",
+            params![
+                group_name,
+                recipient_email,
+                tracking_description,
+                i64::from(digest_hour),
+                i64::from(digest_minute),
+                i64::from(input.enabled),
+                id,
+            ],
+        )?;
+        if affected == 0 {
+            return Ok(None);
+        }
+        conn.query_row(
+            "SELECT id, group_name, recipient_email, tracking_description, digest_hour, digest_minute, enabled, created_at
+             FROM watch_rules WHERE id = ?1",
+            params![id],
+            |row| {
+                let created_raw: String = row.get(7)?;
+                let created_at = parse_timestamp(&created_raw);
+                Ok(WatchRule {
+                    id: row.get(0)?,
+                    group_name: row.get(1)?,
+                    recipient_email: row.get(2)?,
+                    tracking_description: row.get(3)?,
+                    digest_hour: row.get::<_, i64>(4)? as u8,
+                    digest_minute: row.get::<_, i64>(5)? as u8,
+                    enabled: row.get::<_, i64>(6)? != 0,
+                    created_at,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     pub fn list_rules(&self) -> Result<Vec<WatchRule>> {
@@ -747,6 +813,140 @@ mod tests {
 
         assert!(store.delete_rule(&rule.id)?);
         assert!(!store.is_group_watched("Amigos de Muros")?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_add_rule_validation_rejects_empty_fields() -> Result<()> {
+        let store = Storage::open_in_memory()?;
+
+        let res = store.add_rule(NewWatchRule {
+            group_name: "   ".into(),
+            recipient_email: "test@example.com".into(),
+            tracking_description: "some desc".into(),
+            digest_hour: 20,
+            digest_minute: 0,
+        });
+        assert!(res.is_err());
+
+        let res = store.add_rule(NewWatchRule {
+            group_name: "Valid Group".into(),
+            recipient_email: "test@example.com".into(),
+            tracking_description: "\t\n  ".into(),
+            digest_hour: 20,
+            digest_minute: 0,
+        });
+        assert!(res.is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_set_rule_enabled() -> Result<()> {
+        let store = Storage::open_in_memory()?;
+        let rule = store.add_rule(NewWatchRule {
+            group_name: "Group A".into(),
+            recipient_email: "test@example.com".into(),
+            tracking_description: "test".into(),
+            digest_hour: 12,
+            digest_minute: 0,
+        })?;
+        assert!(rule.enabled);
+
+        // Pause rule
+        assert!(store.set_rule_enabled(&rule.id, false)?);
+        let fetched = store.get_rule(&rule.id)?.unwrap();
+        assert!(!fetched.enabled);
+
+        // Resume rule
+        assert!(store.set_rule_enabled(&rule.id, true)?);
+        let fetched = store.get_rule(&rule.id)?.unwrap();
+        assert!(fetched.enabled);
+
+        // Unknown id
+        assert!(!store.set_rule_enabled("non-existent-id", false)?);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_update_rule() -> Result<()> {
+        let store = Storage::open_in_memory()?;
+        let rule = store.add_rule(NewWatchRule {
+            group_name: "Initial Group".into(),
+            recipient_email: "old@example.com".into(),
+            tracking_description: "old desc".into(),
+            digest_hour: 10,
+            digest_minute: 15,
+        })?;
+
+        // Update fields
+        let updated = store.update_rule(
+            &rule.id,
+            UpdateWatchRule {
+                group_name: "Updated Group".into(),
+                recipient_email: "new@example.com".into(),
+                tracking_description: "new desc".into(),
+                digest_hour: 22,
+                digest_minute: 45,
+                enabled: false,
+            },
+        )?;
+        assert!(updated.is_some());
+        let updated = updated.unwrap();
+        assert_eq!(updated.id, rule.id);
+        assert_eq!(updated.group_name, "Updated Group");
+        assert_eq!(updated.recipient_email, "new@example.com");
+        assert_eq!(updated.tracking_description, "new desc");
+        assert_eq!(updated.digest_hour, 22);
+        assert_eq!(updated.digest_minute, 45);
+        assert!(!updated.enabled);
+        assert_eq!(
+            updated.created_at.timestamp_millis(),
+            rule.created_at.timestamp_millis()
+        );
+
+        // Empty validation in update_rule
+        let empty_group = store.update_rule(
+            &rule.id,
+            UpdateWatchRule {
+                group_name: "  ".into(),
+                recipient_email: "new@example.com".into(),
+                tracking_description: "new desc".into(),
+                digest_hour: 22,
+                digest_minute: 45,
+                enabled: true,
+            },
+        );
+        assert!(empty_group.is_err());
+
+        let empty_desc = store.update_rule(
+            &rule.id,
+            UpdateWatchRule {
+                group_name: "Updated Group".into(),
+                recipient_email: "new@example.com".into(),
+                tracking_description: "".into(),
+                digest_hour: 22,
+                digest_minute: 45,
+                enabled: true,
+            },
+        );
+        assert!(empty_desc.is_err());
+
+        // Unknown id returns None
+        let not_found = store.update_rule(
+            "unknown-id",
+            UpdateWatchRule {
+                group_name: "Some Group".into(),
+                recipient_email: "some@example.com".into(),
+                tracking_description: "desc".into(),
+                digest_hour: 10,
+                digest_minute: 0,
+                enabled: true,
+            },
+        )?;
+        assert!(not_found.is_none());
+
         Ok(())
     }
 
