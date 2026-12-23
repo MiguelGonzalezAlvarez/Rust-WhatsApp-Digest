@@ -993,6 +993,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn index_page_contains_resend_fallback_guard_and_error_handling() {
+        let (app, _notifier) = test_app();
+        let res = app
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let html = read_body_string(res).await;
+        // Resend recipient fallback guards
+        assert!(html.contains("smtpUser.includes('@')"));
+        assert!(html.contains("Escribe un correo destino válido para enviar la prueba."));
+        // Double-submit prevention
+        assert!(html.contains("Guardando grupo..."));
+        assert!(html.contains("Guardando ajustes..."));
+        // Status polling error recovery
+        assert!(html.contains("Sin conexión con el servidor"));
+        // Logs/rules/settings error handling
+        assert!(html.contains("Error al cargar las reglas de seguimiento."));
+        assert!(html.contains("Error al cargar el historial de repasos."));
+        assert!(html.contains("Error al cargar los ajustes."));
+    }
+
+    #[tokio::test]
     async fn rules_crud_and_simulate_without_email() {
         let (app, notifier) = test_app();
 
