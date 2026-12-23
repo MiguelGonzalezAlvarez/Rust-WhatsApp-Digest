@@ -679,6 +679,9 @@
     async function refreshStatus() {
       try {
         const res = await fetch('/api/status');
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
         const data = await res.json();
         const badge = document.getElementById('conn-badge');
         const qrBadge = document.getElementById('qr-status-badge');
@@ -718,18 +721,35 @@
         dl.innerHTML = (data.known_groups || [])
           .map(g => `<option value="${escapeHtml(g.name)}"></option>`)
           .join('');
-      } catch (e) {}
+      } catch (e) {
+        const badge = document.getElementById('conn-badge');
+        const qrBadge = document.getElementById('qr-status-badge');
+        if (badge) {
+          badge.className = 'badge err';
+          badge.textContent = 'Sin conexión con el servidor';
+        }
+        if (qrBadge) {
+          qrBadge.className = 'badge err';
+          qrBadge.textContent = 'Desconectado';
+        }
+      }
     }
 
     async function refreshRules() {
-      const res = await fetch('/api/rules');
-      const rules = await res.json();
       const box = document.getElementById('rules-list');
-      if (!rules.length) {
-        box.innerHTML = '<p class="meta">Aún no has añadido ningún grupo. Empieza en el Paso 2.</p>';
-        return;
-      }
-      box.innerHTML = rules.map(r => {
+      try {
+        const res = await fetch('/api/rules');
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          box.innerHTML = `<p class="meta" style="color:var(--err,#f87171);">${escapeHtml(err.error || 'Error al cargar las reglas de seguimiento.')}</p>`;
+          return;
+        }
+        const rules = await res.json();
+        if (!rules.length) {
+          box.innerHTML = '<p class="meta">Aún no has añadido ningún grupo. Empieza en el Paso 2.</p>';
+          return;
+        }
+        box.innerHTML = rules.map(r => {
         const destLabel = r.recipient_email && r.recipient_email.trim()
           ? `Correo: ${escapeHtml(r.recipient_email)}`
           : 'Destino: Push ntfy.sh';
@@ -797,6 +817,9 @@
         </div>
       `;
       }).join('');
+      } catch (e) {
+        box.innerHTML = '<p class="meta" style="color:var(--err,#f87171);">Error de conexión al cargar las reglas de seguimiento.</p>';
+      }
     }
 
     document.getElementById('quick-fill-bar').addEventListener('click', (e) => {
@@ -863,11 +886,10 @@
     });
     document.getElementById('test-ntfy-btn').addEventListener('click', async () => {
       const btn = document.getElementById('test-ntfy-btn');
-      const recipient = (
-        document.getElementById('test-email-recipient').value ||
-        document.getElementById('smtp-user').value ||
-        ''
-      ).trim();
+      const emailInput = (document.getElementById('test-email-recipient').value || '').trim();
+      const smtpUser = (document.getElementById('smtp-user').value || '').trim();
+      const fallbackUser = smtpUser.includes('@') ? smtpUser : '';
+      const recipient = emailInput.includes('@') ? emailInput : fallbackUser;
       btn.disabled = true;
       setToast('test-ntfy-toast', 'Enviando notificación de prueba...');
       try {
@@ -890,26 +912,44 @@
     });
 
     async function refreshLogs() {
-      const res = await fetch('/api/logs');
-      const logs = await res.json();
       const box = document.getElementById('logs-list');
-      if (!logs.length) {
-        box.innerHTML = '<p class="meta">Todavía no se ha ejecutado ningún repaso.</p>';
-        return;
+      try {
+        const res = await fetch('/api/logs');
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          box.innerHTML = `<p class="meta" style="color:var(--err,#f87171);">${escapeHtml(err.error || 'Error al cargar el historial de repasos.')}</p>`;
+          return;
+        }
+        const logs = await res.json();
+        if (!logs.length) {
+          box.innerHTML = '<p class="meta">Todavía no se ha ejecutado ningún repaso.</p>';
+          return;
+        }
+        box.innerHTML = logs.map(l => `
+          <div class="log-item">
+            <strong>${escapeHtml(l.group_name)}</strong> — ${l.email_sent ? '📧 Enviado' : (l.should_notify ? '🔔 Relevante' : '✅ Sin novedades')}
+            <div class="meta">${escapeHtml(new Date(l.sent_at).toLocaleString())} · Tokens estimados: ${Number(l.estimated_tokens) || 0}</div>
+            <div class="meta">${escapeHtml(l.summary)}</div>
+          </div>
+        `).join('');
+      } catch (e) {
+        box.innerHTML = '<p class="meta" style="color:var(--err,#f87171);">Error de conexión al cargar el historial de repasos.</p>';
       }
-      box.innerHTML = logs.map(l => `
-        <div class="log-item">
-          <strong>${escapeHtml(l.group_name)}</strong> — ${l.email_sent ? '📧 Enviado' : (l.should_notify ? '🔔 Relevante' : '✅ Sin novedades')}
-          <div class="meta">${escapeHtml(new Date(l.sent_at).toLocaleString())} · Tokens estimados: ${Number(l.estimated_tokens) || 0}</div>
-          <div class="meta">${escapeHtml(l.summary)}</div>
-        </div>
-      `).join('');
     }
 
     async function loadSettings() {
-      const res = await fetch('/api/settings');
-      const s = await res.json();
-      applySettingsToForm(s);
+      try {
+        const res = await fetch('/api/settings');
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          setToast('settings-toast', err.error || 'Error al cargar los ajustes.', true);
+          return;
+        }
+        const s = await res.json();
+        applySettingsToForm(s);
+      } catch (e) {
+        setToast('settings-toast', 'Error de red al cargar los ajustes.', true);
+      }
     }
 
     function applyAutostartStatus(data) {
@@ -1072,81 +1112,104 @@
 
     document.getElementById('rule-form').addEventListener('submit', async (e) => {
       e.preventDefault();
+      const form = e.target;
+      const submitBtn = form.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = true;
+      setToast('rule-toast', 'Guardando grupo...');
+
       const [h, m] = document.getElementById('digest-time').value.split(':').map(Number);
       const email = document.getElementById('recipient-email').value.trim();
-      const res = await fetch('/api/rules', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          group_name: document.getElementById('group-name').value.trim(),
-          recipient_email: email,
-          tracking_description: document.getElementById('tracking-desc').value.trim(),
-          digest_hour: h,
-          digest_minute: m
-        })
-      });
-      if (res.ok) {
-        setToast('rule-toast', 'Grupo guardado. Ya puedes probarlo abajo en el Paso 4.');
-        if (email && !document.getElementById('test-email-recipient').value) {
-          document.getElementById('test-email-recipient').value = email;
+
+      try {
+        const res = await fetch('/api/rules', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            group_name: document.getElementById('group-name').value.trim(),
+            recipient_email: email,
+            tracking_description: document.getElementById('tracking-desc').value.trim(),
+            digest_hour: h,
+            digest_minute: m
+          })
+        });
+        if (res.ok) {
+          setToast('rule-toast', 'Grupo guardado. Ya puedes probarlo abajo en el Paso 4.');
+          if (email && !document.getElementById('test-email-recipient').value) {
+            document.getElementById('test-email-recipient').value = email;
+          }
+          form.reset();
+          document.getElementById('digest-time').value = '21:30';
+          refreshRules();
+        } else {
+          const err = await res.json().catch(() => ({}));
+          setToast('rule-toast', err.error || 'Error guardando grupo', true);
         }
-        e.target.reset();
-        document.getElementById('digest-time').value = '21:30';
-        refreshRules();
-      } else {
-        const err = await res.json().catch(() => ({}));
-        setToast('rule-toast', err.error || 'Error guardando grupo', true);
+      } catch (err) {
+        setToast('rule-toast', 'Error de red al guardar el grupo.', true);
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
       }
     });
 
     document.getElementById('settings-form').addEventListener('submit', async (e) => {
       e.preventDefault();
+      const form = e.target;
+      const submitBtn = form.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = true;
+      setToast('settings-toast', 'Guardando ajustes...');
+
       const smtpUser = document.getElementById('smtp-user').value.trim();
-      const res = await fetch('/api/settings', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          notification_channel: document.getElementById('notif-channel').value,
-          ntfy_server_url: document.getElementById('ntfy-server-url').value,
-          ntfy_topic: document.getElementById('ntfy-topic').value,
-          smtp_host: document.getElementById('smtp-host').value,
-          smtp_port: Number(document.getElementById('smtp-port').value),
-          smtp_username: smtpUser,
-          smtp_password: document.getElementById('smtp-pass').value || null,
-          smtp_from: document.getElementById('smtp-from').value,
-          llm_provider: document.getElementById('llm-provider').value,
-          llm_api_key: document.getElementById('llm-key').value || null,
-          llm_model: document.getElementById('llm-model').value,
-          llm_base_url: document.getElementById('llm-base').value
-        })
-      });
-      if (res.ok) {
-        const s = await res.json();
-        if (isStep1Configured(s)) {
-          step1ManuallyExpanded = false;
+      try {
+        const res = await fetch('/api/settings', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            notification_channel: document.getElementById('notif-channel').value,
+            ntfy_server_url: document.getElementById('ntfy-server-url').value,
+            ntfy_topic: document.getElementById('ntfy-topic').value,
+            smtp_host: document.getElementById('smtp-host').value,
+            smtp_port: Number(document.getElementById('smtp-port').value),
+            smtp_username: smtpUser,
+            smtp_password: document.getElementById('smtp-pass').value || null,
+            smtp_from: document.getElementById('smtp-from').value,
+            llm_provider: document.getElementById('llm-provider').value,
+            llm_api_key: document.getElementById('llm-key').value || null,
+            llm_model: document.getElementById('llm-model').value,
+            llm_base_url: document.getElementById('llm-base').value
+          })
+        });
+        if (res.ok) {
+          const s = await res.json();
+          if (isStep1Configured(s)) {
+            step1ManuallyExpanded = false;
+          }
+          applySettingsToForm(s);
+          if (smtpUser && smtpUser.includes('@') && !document.getElementById('test-email-recipient').value) {
+            document.getElementById('test-email-recipient').value = smtpUser;
+          }
+          setToast('settings-toast', 'Ajustes guardados correctamente.');
+        } else {
+          const err = await res.json().catch(() => ({}));
+          setToast('settings-toast', err.error || 'Error guardando ajustes.', true);
         }
-        applySettingsToForm(s);
-        if (smtpUser && smtpUser.includes('@') && !document.getElementById('test-email-recipient').value) {
-          document.getElementById('test-email-recipient').value = smtpUser;
-        }
-        setToast('settings-toast', 'Ajustes guardados correctamente.');
-      } else {
-        const err = await res.json().catch(() => ({}));
-        setToast('settings-toast', err.error || 'Error guardando ajustes.', true);
+      } catch (err) {
+        setToast('settings-toast', 'Error de red al guardar los ajustes.', true);
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
+        document.getElementById('smtp-pass').value = '';
+        document.getElementById('llm-key').value = '';
       }
-      document.getElementById('smtp-pass').value = '';
-      document.getElementById('llm-key').value = '';
     });
 
     document.getElementById('test-email-btn').addEventListener('click', async () => {
       const btn = document.getElementById('test-email-btn');
-      const recipient = (
-        document.getElementById('test-email-recipient').value ||
-        document.getElementById('smtp-user').value ||
-        ''
-      ).trim();
-      if (!recipient) {
-        setToast('test-email-toast', 'Escribe un correo destino para enviar la prueba.', true);
+      const recipientInput = (document.getElementById('test-email-recipient').value || '').trim();
+      const smtpUser = (document.getElementById('smtp-user').value || '').trim();
+      const fallbackUser = smtpUser.includes('@') ? smtpUser : '';
+      const recipient = recipientInput || fallbackUser;
+      if (!recipient || !recipient.includes('@')) {
+        setToast('test-email-toast', 'Escribe un correo destino válido para enviar la prueba.', true);
+        document.getElementById('test-email-recipient').focus();
         return;
       }
       btn.disabled = true;
