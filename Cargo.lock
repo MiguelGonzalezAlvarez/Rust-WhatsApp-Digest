@@ -3721,6 +3721,7 @@ dependencies = [
  "axum",
  "clap",
  "dirs",
+ "futures-util",
  "http-body-util",
  "objc2",
  "objc2-app-kit",
