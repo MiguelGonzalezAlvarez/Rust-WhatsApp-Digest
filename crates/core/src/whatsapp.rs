@@ -57,6 +57,10 @@ impl WhatsAppBridge {
         self.status_rx.clone()
     }
 
+    pub fn set_status(&self, status: ConnectionStatus) {
+        let _ = self.status_tx.send(status);
+    }
+
     /// Explicitly triggers graceful shutdown of the underlying WhatsApp client (if connected)
     /// and signals the background reconnect loop to terminate.
     pub async fn shutdown(&self) {

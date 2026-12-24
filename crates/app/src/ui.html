@@ -676,6 +676,88 @@
       `;
     }
 
+    let lastQrSvg = null;
+    let lastConnectionState = null;
+    let lastGroupsJson = null;
+    let eventSource = null;
+
+    function markOffline() {
+      const badge = document.getElementById('conn-badge');
+      const qrBadge = document.getElementById('qr-status-badge');
+      if (badge) {
+        badge.className = 'badge err';
+        badge.textContent = 'Sin conexión con el servidor';
+      }
+      if (qrBadge) {
+        qrBadge.className = 'badge err';
+        qrBadge.textContent = 'Desconectado';
+      }
+    }
+
+    function applyStatusUpdate(data) {
+      if (!data || !data.connection) return;
+      const badge = document.getElementById('conn-badge');
+      const qrBadge = document.getElementById('qr-status-badge');
+      const qrBox = document.getElementById('qr-container');
+      const c = data.connection;
+
+      if (c.state === 'connected') {
+        const text = `WhatsApp conectado (${Number(c.groups_count) || 0} grupos)`;
+        badge.className = 'badge ok';
+        badge.textContent = text;
+        qrBadge.className = 'badge ok';
+        qrBadge.textContent = 'Vinculado';
+        if (lastConnectionState !== 'connected') {
+          qrBox.innerHTML = '<p style="color:#34d399;font-weight:700;margin:0;">Dispositivo vinculado y escuchando en segundo plano.</p>';
+          lastQrSvg = null;
+        }
+      } else if (c.state === 'awaiting_qr') {
+        badge.className = 'badge warn';
+        badge.textContent = 'Esperando escaneo QR';
+        qrBadge.className = 'badge warn';
+        qrBadge.textContent = 'Escanea el QR';
+        if (c.qr_svg && c.qr_svg !== lastQrSvg) {
+          qrBox.innerHTML = c.qr_svg;
+          lastQrSvg = c.qr_svg;
+        }
+      } else if (c.state === 'error') {
+        badge.className = 'badge err';
+        badge.textContent = 'Error de conexión';
+        qrBadge.className = 'badge err';
+        qrBadge.textContent = 'Error';
+        const p = document.createElement('p');
+        p.style.color = '#f87171';
+        p.textContent = c.message || 'Error de conexión';
+        qrBox.replaceChildren(p);
+        lastQrSvg = null;
+      } else {
+        badge.className = 'badge warn';
+        badge.textContent = 'Conectando...';
+        qrBadge.className = 'badge warn';
+        qrBadge.textContent = 'Conectando';
+        if (lastConnectionState !== c.state) {
+          const p = document.createElement('p');
+          p.style.color = '#94a3b8';
+          p.textContent = 'Iniciando conexión con WhatsApp...';
+          qrBox.replaceChildren(p);
+          lastQrSvg = null;
+        }
+      }
+      lastConnectionState = c.state;
+
+      const groups = data.known_groups || [];
+      const groupsJson = JSON.stringify(groups);
+      if (groupsJson !== lastGroupsJson) {
+        lastGroupsJson = groupsJson;
+        const dl = document.getElementById('known-groups');
+        if (dl) {
+          dl.innerHTML = groups
+            .map(g => `<option value="${escapeHtml(g.name)}"></option>`)
+            .join('');
+        }
+      }
+    }
+
     async function refreshStatus() {
       try {
         const res = await fetch('/api/status');
@@ -683,56 +765,36 @@
           throw new Error(`HTTP ${res.status}`);
         }
         const data = await res.json();
-        const badge = document.getElementById('conn-badge');
-        const qrBadge = document.getElementById('qr-status-badge');
-        const qrBox = document.getElementById('qr-container');
-        const c = data.connection;
-
-        if (c.state === 'connected') {
-          const text = `WhatsApp conectado (${Number(c.groups_count) || 0} grupos)`;
-          badge.className = 'badge ok';
-          badge.textContent = text;
-          qrBadge.className = 'badge ok';
-          qrBadge.textContent = 'Vinculado';
-          qrBox.innerHTML = '<p style="color:#34d399;font-weight:700;margin:0;">Dispositivo vinculado y escuchando en segundo plano.</p>';
-        } else if (c.state === 'awaiting_qr') {
-          badge.className = 'badge warn';
-          badge.textContent = 'Esperando escaneo QR';
-          qrBadge.className = 'badge warn';
-          qrBadge.textContent = 'Escanea el QR';
-          qrBox.innerHTML = c.qr_svg;
-        } else if (c.state === 'error') {
-          badge.className = 'badge err';
-          badge.textContent = 'Error de conexión';
-          qrBadge.className = 'badge err';
-          qrBadge.textContent = 'Error';
-          const p = document.createElement('p');
-          p.style.color = '#f87171';
-          p.textContent = c.message || 'Error de conexión';
-          qrBox.replaceChildren(p);
-        } else {
-          badge.className = 'badge warn';
-          badge.textContent = 'Conectando...';
-          qrBadge.className = 'badge warn';
-          qrBadge.textContent = 'Conectando';
-        }
-
-        const dl = document.getElementById('known-groups');
-        dl.innerHTML = (data.known_groups || [])
-          .map(g => `<option value="${escapeHtml(g.name)}"></option>`)
-          .join('');
+        applyStatusUpdate(data);
       } catch (e) {
-        const badge = document.getElementById('conn-badge');
-        const qrBadge = document.getElementById('qr-status-badge');
-        if (badge) {
-          badge.className = 'badge err';
-          badge.textContent = 'Sin conexión con el servidor';
-        }
-        if (qrBadge) {
-          qrBadge.className = 'badge err';
-          qrBadge.textContent = 'Desconectado';
-        }
+        markOffline();
       }
+    }
+
+    function initEventStream() {
+      if (!window.EventSource) {
+        refreshStatus();
+        return;
+      }
+
+      if (eventSource) {
+        try { eventSource.close(); } catch (_) {}
+      }
+
+      eventSource = new EventSource('/api/events');
+
+      eventSource.onmessage = function (e) {
+        try {
+          const data = JSON.parse(e.data);
+          applyStatusUpdate(data);
+        } catch (err) {
+          console.error('Error al procesar evento SSE:', err);
+        }
+      };
+
+      eventSource.onerror = function () {
+        markOffline();
+      };
     }
 
     async function refreshRules() {
@@ -1366,12 +1428,11 @@
       }
     }
 
-    refreshStatus();
+    initEventStream();
     refreshRules();
     refreshLogs();
     loadSettings();
     loadAutostart();
-    setInterval(refreshStatus, 2500);
   </script>
 </body>
 </html>

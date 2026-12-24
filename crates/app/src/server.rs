@@ -1,11 +1,14 @@
+use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
 use whatsapp_digest_core::{
     AppSettings, ConnectionStatus, DigestPipeline, KnownGroup, LlmProviderKind, NewWatchRule,
@@ -128,6 +131,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/logout", post(logout_route))
         .route("/", get(index_page))
         .route("/api/status", get(get_status))
+        .route("/api/events", get(get_events))
         .route("/api/rules", get(list_rules).post(create_rule))
         .route("/api/rules/{id}", put(update_rule).delete(delete_rule))
         .route("/api/rules/{id}/toggle", post(toggle_rule))
@@ -483,6 +487,53 @@ async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
         connection: state.bridge.status(),
         known_groups,
     })
+}
+
+async fn get_events(
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.bridge.subscribe_status();
+    let storage = state.storage.clone();
+
+    let stream = futures_util::stream::unfold(
+        (rx, storage, true),
+        |(mut rx, storage, initial)| async move {
+            if initial {
+                let conn = rx.borrow().clone();
+                let known_groups = storage.list_known_groups().unwrap_or_default();
+                let payload = StatusResponse {
+                    connection: conn,
+                    known_groups,
+                };
+                match Event::default().json_data(&payload) {
+                    Ok(event) => Some((Ok(event), (rx, storage, false))),
+                    Err(err) => {
+                        tracing::warn!("Failed to serialize initial SSE status event: {err}");
+                        None
+                    }
+                }
+            } else {
+                if rx.changed().await.is_err() {
+                    return None;
+                }
+                let conn = rx.borrow_and_update().clone();
+                let known_groups = storage.list_known_groups().unwrap_or_default();
+                let payload = StatusResponse {
+                    connection: conn,
+                    known_groups,
+                };
+                match Event::default().json_data(&payload) {
+                    Ok(event) => Some((Ok(event), (rx, storage, false))),
+                    Err(err) => {
+                        tracing::warn!("Failed to serialize SSE status event: {err}");
+                        None
+                    }
+                }
+            }
+        },
+    );
+
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
 async fn list_rules(
@@ -957,6 +1008,30 @@ mod tests {
         String::from_utf8(bytes.to_vec()).expect("utf8 body")
     }
 
+    fn test_app_with_bridge(
+        bridge: WhatsAppBridge,
+        storage: Storage,
+    ) -> (Router, Arc<MockNotifier>) {
+        let notifier = Arc::new(MockNotifier {
+            digest_calls: AtomicUsize::new(0),
+            test_calls: AtomicUsize::new(0),
+            test_notif_calls: AtomicUsize::new(0),
+        });
+        let pipeline = DigestPipeline::new(
+            storage.clone(),
+            Arc::new(SmartAnalyzer::new()),
+            notifier.clone(),
+        );
+        let router = build_router(AppState {
+            storage,
+            bridge,
+            pipeline,
+            autostart: MockAutostart::supported(false),
+            auth_token: None,
+        });
+        (router, notifier)
+    }
+
     #[tokio::test]
     async fn status_endpoint_returns_connection_and_known_groups() {
         let (app, _) = test_app();
@@ -973,6 +1048,96 @@ mod tests {
         let body: Value = serde_json::from_str(&read_body_string(res).await).unwrap();
         assert_eq!(body["connection"]["state"], "disconnected");
         assert!(body["known_groups"].is_array());
+    }
+
+    #[tokio::test]
+    async fn events_endpoint_streams_initial_status_and_updates() {
+        let storage = Storage::open_in_memory().expect("in-memory sqlite");
+        storage
+            .upsert_known_group("123@g.us", "Padel Club")
+            .unwrap();
+        let bridge = WhatsAppBridge::new();
+        let (app, _) = test_app_with_bridge(bridge.clone(), storage);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get("content-type")
+                .and_then(|h| h.to_str().ok()),
+            Some("text/event-stream")
+        );
+
+        let mut body = res.into_body();
+
+        // 1. Initial event is dispatched immediately with current status and known groups
+        let frame = body.frame().await.expect("frame").expect("ok frame");
+        let data = frame.into_data().expect("data chunk");
+        let text = String::from_utf8(data.to_vec()).expect("utf-8");
+        assert!(text.starts_with("data:"));
+        let json_str = text.strip_prefix("data:").unwrap().trim();
+        let val: Value = serde_json::from_str(json_str).expect("json parsed");
+        assert_eq!(val["connection"]["state"], "disconnected");
+        assert_eq!(val["known_groups"][0]["name"], "Padel Club");
+
+        // 2. Transition status on bridge
+        bridge.set_status(ConnectionStatus::AwaitingQr {
+            qr_svg: "<svg>qr-code</svg>".to_string(),
+        });
+
+        // 3. Receive transition event
+        let frame2 = body.frame().await.expect("frame2").expect("ok frame2");
+        let data2 = frame2.into_data().expect("data chunk2");
+        let text2 = String::from_utf8(data2.to_vec()).expect("utf-8");
+        assert!(text2.starts_with("data:"));
+        let json_str2 = text2.strip_prefix("data:").unwrap().trim();
+        let val2: Value = serde_json::from_str(json_str2).expect("json2 parsed");
+        assert_eq!(val2["connection"]["state"], "awaiting_qr");
+        assert_eq!(val2["connection"]["qr_svg"], "<svg>qr-code</svg>");
+    }
+
+    #[tokio::test]
+    async fn events_endpoint_requires_auth_when_token_configured() {
+        let (app, _) = test_app_with_token("secret123");
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        let res_auth = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/events?token=secret123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_auth.status(), StatusCode::OK);
+        assert_eq!(
+            res_auth
+                .headers()
+                .get("content-type")
+                .and_then(|h| h.to_str().ok()),
+            Some("text/event-stream")
+        );
     }
 
     #[tokio::test]
@@ -1013,6 +1178,11 @@ mod tests {
         assert!(html.contains("Error al cargar las reglas de seguimiento."));
         assert!(html.contains("Error al cargar el historial de repasos."));
         assert!(html.contains("Error al cargar los ajustes."));
+        // SSE event stream and QR deduplication
+        assert!(html.contains("new EventSource('/api/events')"));
+        assert!(html.contains("lastQrSvg"));
+        assert!(html.contains("initEventStream()"));
+        assert!(!html.contains("setInterval(refreshStatus, 2500)"));
     }
 
     #[tokio::test]
