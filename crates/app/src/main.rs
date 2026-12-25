@@ -139,7 +139,7 @@ fn main() -> Result<()> {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let (status_rx, server_handle, scheduler_handle, bridge_handle) = rt.block_on(async {
+    let (status_rx, mut server_handle, scheduler_handle, bridge_handle) = rt.block_on(async {
         let bridge = WhatsAppBridge::new();
         let bridge_handle = bridge.spawn(wa_session_db, storage.clone(), shutdown_rx.clone());
         let status_rx = bridge.subscribe_status();
@@ -197,6 +197,7 @@ fn main() -> Result<()> {
     }
 
     if !cli.server && !cli.no_tray {
+        let _guard = rt.enter();
         tray::run_tray_loop(
             browser_url,
             status_rx,
@@ -205,13 +206,38 @@ fn main() -> Result<()> {
         );
     }
 
+    if !*shutdown_rx.borrow() {
+        let mut exit_rx = shutdown_rx.clone();
+        rt.block_on(async {
+            tokio::select! {
+                _ = async {
+                    while !*exit_rx.borrow() {
+                        if exit_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                } => {}
+                res = &mut server_handle => {
+                    match res {
+                        Ok(Ok(())) => info!("HTTP server shut down cleanly"),
+                        Ok(Err(err)) => error!("HTTP server exited with error: {err:#}"),
+                        Err(join_err) => error!("HTTP server task join error: {join_err:#}"),
+                    }
+                    let _ = shutdown_tx.send(true);
+                }
+            }
+        });
+    }
+
     rt.block_on(async {
         info!("Waiting for background tasks to shut down gracefully...");
         let shutdown_future = async {
-            match server_handle.await {
-                Ok(Ok(())) => info!("HTTP server shut down cleanly"),
-                Ok(Err(err)) => error!("HTTP server exited with error: {err:#}"),
-                Err(join_err) => error!("HTTP server task join error: {join_err:#}"),
+            if !server_handle.is_finished() {
+                match server_handle.await {
+                    Ok(Ok(())) => info!("HTTP server shut down cleanly"),
+                    Ok(Err(err)) => error!("HTTP server exited with error: {err:#}"),
+                    Err(join_err) => error!("HTTP server task join error: {join_err:#}"),
+                }
             }
 
             match scheduler_handle.await {
