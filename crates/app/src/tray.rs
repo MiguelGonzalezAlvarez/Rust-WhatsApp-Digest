@@ -8,6 +8,7 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 use whatsapp_digest_core::ConnectionStatus;
 
 const TRAY_ICON_SIZE: u32 = 32;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 const TRAY_POLL_INTERVAL: Duration = Duration::from_millis(75);
 
 /// Formats the WhatsApp `ConnectionStatus` for the system tray status menu item.
@@ -158,73 +159,200 @@ fn pump_os_events() {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn pump_os_events() {}
+#[derive(Debug)]
+enum TrayWakeSignal {
+    Status(ConnectionStatus),
+    Shutdown,
+}
 
-/// Runs the desktop system tray loop on the calling thread until shutdown or tray Quit.
-///
-/// If the OS has no active tray host (e.g., headless Linux without D-Bus), logs a warning and
-/// waits quietly on `shutdown_rx` so the HTTP dashboard and background scheduler stay alive.
-pub fn run_tray_loop(
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn run_linux_tray_loop(
+    ctrl: TrayController,
     dashboard_url: String,
-    mut status_rx: watch::Receiver<ConnectionStatus>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    status_rx: watch::Receiver<ConnectionStatus>,
+    shutdown_rx: watch::Receiver<bool>,
     shutdown_tx: watch::Sender<bool>,
 ) {
-    init_os_tray_runtime();
-    let initial_status = status_rx.borrow().clone();
-    let controller = match TrayController::try_new(&initial_status) {
-        Ok(ctrl) => {
-            info!("System tray icon initialized");
-            Some(ctrl)
-        }
-        Err(err) => {
-            warn!("System tray unavailable; continuing without tray icon: {err:#}");
-            None
-        }
-    };
+    let (wake_tx, wake_rx) = crossbeam_channel::unbounded::<TrayWakeSignal>();
+
+    let status_wake_tx = wake_tx.clone();
+    let mut status_rx_clone = status_rx.clone();
+    let shutdown_wake_tx = wake_tx.clone();
+    let mut shutdown_rx_clone = shutdown_rx.clone();
+
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            while status_rx_clone.changed().await.is_ok() {
+                let status = status_rx_clone.borrow().clone();
+                if status_wake_tx.send(TrayWakeSignal::Status(status)).is_err() {
+                    break;
+                }
+            }
+        });
+        handle.spawn(async move {
+            while shutdown_rx_clone.changed().await.is_ok() {
+                if *shutdown_rx_clone.borrow() {
+                    let _ = shutdown_wake_tx.send(TrayWakeSignal::Shutdown);
+                    break;
+                }
+            }
+        });
+    } else {
+        std::thread::spawn(move || {
+            while status_rx_clone.has_changed().is_ok() {
+                if status_rx_clone.has_changed().unwrap_or(false) {
+                    let status = status_rx_clone.borrow_and_update().clone();
+                    if status_wake_tx.send(TrayWakeSignal::Status(status)).is_err() {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        std::thread::spawn(move || {
+            while shutdown_rx_clone.has_changed().is_ok() {
+                if shutdown_rx_clone.has_changed().unwrap_or(false)
+                    && *shutdown_rx_clone.borrow_and_update()
+                {
+                    let _ = shutdown_wake_tx.send(TrayWakeSignal::Shutdown);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+    }
 
     loop {
         if *shutdown_rx.borrow() {
             break;
         }
 
-        if let Some(ref ctrl) = controller {
-            pump_os_events();
-
-            if status_rx.has_changed().unwrap_or(false) {
-                let latest = status_rx.borrow_and_update().clone();
-                ctrl.update_status(&latest);
-            }
-
-            while let Ok(event) = MenuEvent::receiver().try_recv() {
-                if event.id == ctrl.open_item_id {
-                    if let Err(err) = open::that(&dashboard_url) {
-                        warn!("Failed to open dashboard from tray: {err:#}");
+        crossbeam_channel::select! {
+            recv(MenuEvent::receiver()) -> event => {
+                if let Ok(event) = event {
+                    if event.id == ctrl.open_item_id {
+                        if let Err(err) = open::that(&dashboard_url) {
+                            warn!("Failed to open dashboard from tray: {err:#}");
+                        }
+                    } else if event.id == ctrl.quit_item_id {
+                        info!("Quit selected from system tray; shutting down");
+                        let _ = shutdown_tx.send(true);
+                        return;
                     }
-                } else if event.id == ctrl.quit_item_id {
-                    info!("Quit selected from system tray; shutting down");
-                    let _ = shutdown_tx.send(true);
-                    return;
                 }
             }
-
-            while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-                if let TrayIconEvent::Click {
+            recv(TrayIconEvent::receiver()) -> event => {
+                if let Ok(TrayIconEvent::Click {
                     button: MouseButton::Left,
                     button_state: MouseButtonState::Up,
                     ..
-                } = event
+                }) = event
                     && let Err(err) = open::that(&dashboard_url)
                 {
                     warn!("Failed to open dashboard on tray click: {err:#}");
                 }
             }
-        } else if shutdown_rx.has_changed().unwrap_or(false) && *shutdown_rx.borrow_and_update() {
+            recv(wake_rx) -> wake => {
+                match wake {
+                    Ok(TrayWakeSignal::Status(status)) => {
+                        ctrl.update_status(&status);
+                    }
+                    Ok(TrayWakeSignal::Shutdown) | Err(_) => {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn run_polled_tray_loop(
+    ctrl: TrayController,
+    dashboard_url: String,
+    mut status_rx: watch::Receiver<ConnectionStatus>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_tx: watch::Sender<bool>,
+) {
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        pump_os_events();
+
+        if status_rx.has_changed().unwrap_or(false) {
+            let latest = status_rx.borrow_and_update().clone();
+            ctrl.update_status(&latest);
+        }
+
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            if event.id == ctrl.open_item_id {
+                if let Err(err) = open::that(&dashboard_url) {
+                    warn!("Failed to open dashboard from tray: {err:#}");
+                }
+            } else if event.id == ctrl.quit_item_id {
+                info!("Quit selected from system tray; shutting down");
+                let _ = shutdown_tx.send(true);
+                return;
+            }
+        }
+
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            #[cfg(not(target_os = "macos"))]
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+                && let Err(err) = open::that(&dashboard_url)
+            {
+                warn!("Failed to open dashboard on tray click: {err:#}");
+            }
+            #[cfg(target_os = "macos")]
+            let _ = event;
+        }
+
+        if shutdown_rx.has_changed().unwrap_or(false) && *shutdown_rx.borrow_and_update() {
             break;
         }
 
         std::thread::sleep(TRAY_POLL_INTERVAL);
     }
+}
+
+/// Runs the desktop system tray loop on the calling thread until shutdown or tray Quit.
+///
+/// If the OS has no active tray host (e.g., headless Linux without D-Bus), logs a warning and
+/// returns immediately so the application awaits graceful shutdown with zero CPU wakeups.
+pub fn run_tray_loop(
+    dashboard_url: String,
+    status_rx: watch::Receiver<ConnectionStatus>,
+    shutdown_rx: watch::Receiver<bool>,
+    shutdown_tx: watch::Sender<bool>,
+) {
+    init_os_tray_runtime();
+    let initial_status = status_rx.borrow().clone();
+    let ctrl = match TrayController::try_new(&initial_status) {
+        Ok(ctrl) => {
+            info!("System tray icon initialized");
+            ctrl
+        }
+        Err(err) => {
+            warn!("System tray unavailable; continuing without tray icon: {err:#}");
+            return;
+        }
+    };
+
+    if *shutdown_rx.borrow() {
+        return;
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    run_linux_tray_loop(ctrl, dashboard_url, status_rx, shutdown_rx, shutdown_tx);
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    run_polled_tray_loop(ctrl, dashboard_url, status_rx, shutdown_rx, shutdown_tx);
 }
 
 #[cfg(test)]
@@ -278,5 +406,72 @@ mod tests {
             shutdown_rx,
             shutdown_tx,
         );
+    }
+
+    #[test]
+    fn run_tray_loop_returns_immediately_when_tray_unavailable_without_shutdown() {
+        let (_status_tx, status_rx) = watch::channel(ConnectionStatus::Disconnected);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let initial_status = ConnectionStatus::Disconnected;
+        if TrayController::try_new(&initial_status).is_err() {
+            let start = std::time::Instant::now();
+            run_tray_loop(
+                "http://127.0.0.1:3742".to_string(),
+                status_rx,
+                shutdown_rx,
+                shutdown_tx,
+            );
+            assert!(start.elapsed() < Duration::from_millis(100));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tray_wake_signal_bridges_status_and_shutdown_channels() {
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let (wake_tx, wake_rx) = crossbeam_channel::unbounded::<TrayWakeSignal>();
+            let (status_tx, mut status_rx) = watch::channel(ConnectionStatus::Disconnected);
+            let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+            let status_wake_tx = wake_tx.clone();
+            tokio::spawn(async move {
+                while status_rx.changed().await.is_ok() {
+                    let s = status_rx.borrow().clone();
+                    if status_wake_tx.send(TrayWakeSignal::Status(s)).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let shutdown_wake_tx = wake_tx.clone();
+            tokio::spawn(async move {
+                while shutdown_rx.changed().await.is_ok() {
+                    if *shutdown_rx.borrow() {
+                        let _ = shutdown_wake_tx.send(TrayWakeSignal::Shutdown);
+                        break;
+                    }
+                }
+            });
+
+            // Send status change
+            status_tx.send(ConnectionStatus::Connecting).unwrap();
+            let msg = wake_rx
+                .recv_timeout(Duration::from_millis(200))
+                .expect("receive status update");
+            match msg {
+                TrayWakeSignal::Status(ConnectionStatus::Connecting) => {}
+                other => panic!("expected Connecting status, got {other:?}"),
+            }
+
+            // Send shutdown
+            shutdown_tx.send(true).unwrap();
+            let msg = wake_rx
+                .recv_timeout(Duration::from_millis(200))
+                .expect("receive shutdown signal");
+            match msg {
+                TrayWakeSignal::Shutdown => {}
+                other => panic!("expected Shutdown, got {other:?}"),
+            }
+        }
     }
 }

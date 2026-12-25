@@ -15,6 +15,7 @@ anyhow.workspace = true
 auto-launch = "0.6"
 axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
+crossbeam-channel = "0.5"
 dirs = "6"
 open = "5"
 serde.workspace = true
