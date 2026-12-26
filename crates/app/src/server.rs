@@ -546,6 +546,8 @@ fn validate_rule_input(
     group_name: &str,
     tracking_description: &str,
     recipient_email: &str,
+    digest_hour: u8,
+    digest_minute: u8,
     storage: &Storage,
 ) -> Result<(), (StatusCode, Json<ApiError>)> {
     if group_name.trim().is_empty() || tracking_description.trim().is_empty() {
@@ -553,6 +555,24 @@ fn validate_rule_input(
             StatusCode::BAD_REQUEST,
             Json(ApiError {
                 error: "Debes completar el nombre del grupo y qué quieres detectar.".to_string(),
+            }),
+        ));
+    }
+
+    if digest_hour > 23 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiError {
+                error: "La hora del resumen debe estar entre 0 y 23.".to_string(),
+            }),
+        ));
+    }
+
+    if digest_minute > 59 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiError {
+                error: "El minuto del resumen debe estar entre 0 y 59.".to_string(),
             }),
         ));
     }
@@ -581,6 +601,8 @@ async fn create_rule(
         &payload.group_name,
         &payload.tracking_description,
         &payload.recipient_email,
+        payload.digest_hour,
+        payload.digest_minute,
         &state.storage,
     )?;
 
@@ -597,6 +619,8 @@ async fn update_rule(
         &payload.group_name,
         &payload.tracking_description,
         &payload.recipient_email,
+        payload.digest_hour,
+        payload.digest_minute,
         &state.storage,
     )?;
 
@@ -666,12 +690,37 @@ async fn run_rule(
     Path(id): Path<String>,
     Query(query): Query<RunQuery>,
 ) -> Result<Json<whatsapp_digest_core::DigestRunResult>, (StatusCode, Json<ApiError>)> {
+    if state
+        .storage
+        .get_rule(&id)
+        .map_err(internal_error)?
+        .is_none()
+    {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(ApiError {
+                error: "Regla no encontrada".to_string(),
+            }),
+        ));
+    }
+
     state
         .pipeline
         .run_rule(&id, query.dry_run)
         .await
         .map(Json)
-        .map_err(internal_error)
+        .map_err(|err| {
+            if err.to_string().contains("watch rule not found") {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(ApiError {
+                        error: "Regla no encontrada".to_string(),
+                    }),
+                )
+            } else {
+                internal_error(err)
+            }
+        })
 }
 
 async fn simulate_rule(
@@ -679,12 +728,37 @@ async fn simulate_rule(
     Path(id): Path<String>,
     Query(query): Query<SimulateQuery>,
 ) -> Result<Json<whatsapp_digest_core::DigestRunResult>, (StatusCode, Json<ApiError>)> {
+    if state
+        .storage
+        .get_rule(&id)
+        .map_err(internal_error)?
+        .is_none()
+    {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(ApiError {
+                error: "Regla no encontrada".to_string(),
+            }),
+        ));
+    }
+
     state
         .pipeline
         .simulate_poll_and_run(&id, query.send_email)
         .await
         .map(Json)
-        .map_err(internal_error)
+        .map_err(|err| {
+            if err.to_string().contains("watch rule not found") {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(ApiError {
+                        error: "Regla no encontrada".to_string(),
+                    }),
+                )
+            } else {
+                internal_error(err)
+            }
+        })
 }
 
 async fn get_settings(
@@ -698,6 +772,31 @@ async fn update_settings(
     State(state): State<AppState>,
     Json(payload): Json<UpdateSettingsPayload>,
 ) -> Result<Json<PublicSettings>, (StatusCode, Json<ApiError>)> {
+    if payload.smtp_port == 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiError {
+                error: "El puerto SMTP debe ser mayor que 0.".to_string(),
+            }),
+        ));
+    }
+
+    if let Some(ref url) = payload.ntfy_server_url {
+        let trimmed = url.trim();
+        if !trimmed.is_empty()
+            && !trimmed.starts_with("http://")
+            && !trimmed.starts_with("https://")
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ApiError {
+                    error: "La URL del servidor ntfy debe comenzar con http:// o https://."
+                        .to_string(),
+                }),
+            ));
+        }
+    }
+
     let existing = state.storage.get_settings().map_err(internal_error)?;
     let ntfy_server_url = match payload.ntfy_server_url {
         Some(url) if !url.trim().is_empty() => url.trim().trim_end_matches('/').to_string(),
@@ -1450,6 +1549,98 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
 
+        // PUT reject digest_hour > 23
+        assert_eq!(
+            put_rule_status(
+                &rule_id,
+                json!({
+                    "group_name": "Grupo",
+                    "recipient_email": "test@example.com",
+                    "tracking_description": "Desc",
+                    "digest_hour": 24,
+                    "digest_minute": 0
+                })
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+
+        // PUT reject digest_minute > 59
+        assert_eq!(
+            put_rule_status(
+                &rule_id,
+                json!({
+                    "group_name": "Grupo",
+                    "recipient_email": "test@example.com",
+                    "tracking_description": "Desc",
+                    "digest_hour": 20,
+                    "digest_minute": 60
+                })
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+
+        // POST reject digest_hour > 23
+        let post_bad_hour = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/rules")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "group_name": "Grupo",
+                            "recipient_email": "test@example.com",
+                            "tracking_description": "Desc",
+                            "digest_hour": 24,
+                            "digest_minute": 30
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_bad_hour.status(), StatusCode::BAD_REQUEST);
+        let bad_hour_json: Value =
+            serde_json::from_str(&read_body_string(post_bad_hour).await).unwrap();
+        assert_eq!(
+            bad_hour_json["error"],
+            "La hora del resumen debe estar entre 0 y 23."
+        );
+
+        // POST reject digest_minute > 59
+        let post_bad_minute = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/rules")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "group_name": "Grupo",
+                            "recipient_email": "test@example.com",
+                            "tracking_description": "Desc",
+                            "digest_hour": 21,
+                            "digest_minute": 60
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_bad_minute.status(), StatusCode::BAD_REQUEST);
+        let bad_minute_json: Value =
+            serde_json::from_str(&read_body_string(post_bad_minute).await).unwrap();
+        assert_eq!(
+            bad_minute_json["error"],
+            "El minuto del resumen debe estar entre 0 y 59."
+        );
+
         // PUT on non-existent rule returns 404
         assert_eq!(
             put_rule_status(
@@ -1479,6 +1670,40 @@ mod tests {
         assert_eq!(run_res.status(), StatusCode::OK);
         let run_body: Value = serde_json::from_str(&read_body_string(run_res).await).unwrap();
         assert_eq!(run_body["dry_run"], true);
+
+        // Run on non-existent rule returns 404
+        let run_not_found = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/rules/non-existent-rule-id/run?dry_run=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_not_found.status(), StatusCode::NOT_FOUND);
+        let run_nf_json: Value =
+            serde_json::from_str(&read_body_string(run_not_found).await).unwrap();
+        assert_eq!(run_nf_json["error"], "Regla no encontrada");
+
+        // Simulate on non-existent rule returns 404
+        let sim_not_found = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/rules/non-existent-rule-id/simulate")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sim_not_found.status(), StatusCode::NOT_FOUND);
+        let sim_nf_json: Value =
+            serde_json::from_str(&read_body_string(sim_not_found).await).unwrap();
+        assert_eq!(sim_nf_json["error"], "Regla no encontrada");
 
         // Toggle on non-existent rule returns 404
         let toggle_not_found = app
@@ -1586,6 +1811,76 @@ mod tests {
             serde_json::from_str(&read_body_string(preserve_res).await).unwrap();
         assert_eq!(preserve_json["has_smtp_password"], true);
         assert_eq!(preserve_json["has_llm_api_key"], true);
+
+        // PUT settings reject smtp_port == 0
+        let bad_port_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "smtp_host": "smtp.gmail.com",
+                            "smtp_port": 0,
+                            "smtp_username": "tu@gmail.com",
+                            "smtp_password": null,
+                            "smtp_from": "tu@gmail.com",
+                            "llm_provider": "gemini_flash",
+                            "llm_api_key": null,
+                            "llm_model": "gemini-2.5-flash",
+                            "llm_base_url": "http://127.0.0.1:11434/v1"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_port_res.status(), StatusCode::BAD_REQUEST);
+        let bad_port_json: Value =
+            serde_json::from_str(&read_body_string(bad_port_res).await).unwrap();
+        assert_eq!(
+            bad_port_json["error"],
+            "El puerto SMTP debe ser mayor que 0."
+        );
+
+        // PUT settings reject invalid ntfy_server_url scheme
+        let bad_scheme_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "notification_channel": "ntfy",
+                            "ntfy_server_url": "ftp://ntfy.sh",
+                            "smtp_host": "smtp.resend.com",
+                            "smtp_port": 587,
+                            "smtp_username": "resend",
+                            "smtp_password": null,
+                            "smtp_from": "onboarding@resend.dev",
+                            "llm_provider": "polls_only",
+                            "llm_api_key": null,
+                            "llm_model": "gemini-2.5-flash",
+                            "llm_base_url": ""
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_scheme_res.status(), StatusCode::BAD_REQUEST);
+        let bad_scheme_json: Value =
+            serde_json::from_str(&read_body_string(bad_scheme_res).await).unwrap();
+        assert_eq!(
+            bad_scheme_json["error"],
+            "La URL del servidor ntfy debe comenzar con http:// o https://."
+        );
 
         // POST /api/settings/test-email rejects empty recipient and sends for valid one
         let empty_test_res = app
@@ -1892,6 +2187,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(srv_put.status(), StatusCode::BAD_REQUEST);
+
+        // Probing failure in desktop mode (e.g. headless/restricted build_launcher failure)
+        // returns HTTP 200 with supported=false and detail instead of HTTP 500
+        let headless_mgr = Arc::new(crate::autostart::OsAutostartManager::with_exe_resolver(
+            false,
+            3742,
+            None,
+            || Err(anyhow::anyhow!("Sin soporte XDG")),
+        ));
+        let (headless_app, _) = test_app_with_autostart(headless_mgr);
+        let hd_res = headless_app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/settings/autostart")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hd_res.status(), StatusCode::OK);
+        let hd_json: Value = serde_json::from_str(&read_body_string(hd_res).await).unwrap();
+        assert_eq!(hd_json["supported"], false);
+        assert_eq!(hd_json["enabled"], false);
+        assert!(
+            hd_json["detail"]
+                .as_str()
+                .unwrap()
+                .contains("Sin soporte XDG")
+        );
     }
 
     #[tokio::test]

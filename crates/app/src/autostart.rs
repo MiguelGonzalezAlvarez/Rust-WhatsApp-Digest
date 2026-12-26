@@ -40,21 +40,49 @@ pub fn build_autostart_args(port: u16, data_dir: Option<&Path>) -> Vec<String> {
     args
 }
 
+type ExeResolver = Box<dyn Fn() -> Result<PathBuf> + Send + Sync>;
+
 /// Native OS autostart manager backed by `auto-launch` (XDG Autostart, macOS LaunchAgent, Windows Registry).
 pub struct OsAutostartManager {
     server_mode: bool,
     args: Vec<String>,
+    exe_resolver: Option<ExeResolver>,
 }
 
 impl OsAutostartManager {
     pub fn new(server_mode: bool, port: u16, data_dir: Option<PathBuf>) -> Self {
         let args = build_autostart_args(port, data_dir.as_deref());
-        Self { server_mode, args }
+        Self {
+            server_mode,
+            args,
+            exe_resolver: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_exe_resolver<F>(
+        server_mode: bool,
+        port: u16,
+        data_dir: Option<PathBuf>,
+        resolver: F,
+    ) -> Self
+    where
+        F: Fn() -> Result<PathBuf> + Send + Sync + 'static,
+    {
+        let args = build_autostart_args(port, data_dir.as_deref());
+        Self {
+            server_mode,
+            args,
+            exe_resolver: Some(Box::new(resolver)),
+        }
     }
 
     fn build_launcher(&self) -> Result<AutoLaunch> {
-        let exe_path = std::env::current_exe()
-            .context("No se pudo localizar la ruta del ejecutable actual")?;
+        let exe_path = if let Some(ref resolver) = self.exe_resolver {
+            resolver()?
+        } else {
+            std::env::current_exe().context("No se pudo localizar la ruta del ejecutable actual")?
+        };
         let exe_str = exe_path.to_string_lossy().to_string();
 
         AutoLaunchBuilder::new()
@@ -82,10 +110,30 @@ impl AutostartManager for OsAutostartManager {
             });
         }
 
-        let launcher = self.build_launcher()?;
-        let enabled = launcher
-            .is_enabled()
-            .map_err(|err| anyhow!("No se pudo consultar el estado de inicio automático: {err}"))?;
+        let launcher = match self.build_launcher() {
+            Ok(l) => l,
+            Err(err) => {
+                return Ok(AutostartStatus {
+                    supported: false,
+                    enabled: false,
+                    detail: Some(err.to_string()),
+                });
+            }
+        };
+
+        let enabled = match launcher.is_enabled() {
+            Ok(state) => state,
+            Err(err) => {
+                return Ok(AutostartStatus {
+                    supported: false,
+                    enabled: false,
+                    detail: Some(format!(
+                        "No se pudo consultar el estado de inicio automático: {err}"
+                    )),
+                });
+            }
+        };
+
         Ok(AutostartStatus {
             supported: true,
             enabled,
@@ -171,5 +219,21 @@ mod tests {
         assert!(!status.enabled);
         assert!(status.detail.is_some());
         assert!(mgr.set_enabled(true).is_err());
+    }
+
+    #[test]
+    fn os_autostart_manager_status_handles_launcher_failure_gracefully() {
+        let mgr = OsAutostartManager::with_exe_resolver(false, DEFAULT_PORT, None, || {
+            Err(anyhow!("No se pudo localizar el binario"))
+        });
+        let status = mgr.status().expect("status must return Ok");
+        assert!(!status.supported);
+        assert!(!status.enabled);
+        assert!(
+            status
+                .detail
+                .unwrap()
+                .contains("No se pudo localizar el binario")
+        );
     }
 }
