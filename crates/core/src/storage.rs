@@ -280,13 +280,16 @@ impl Storage {
         if group_name.is_empty() || tracking_description.is_empty() {
             bail!("group_name and tracking_description cannot be empty");
         }
+        if input.digest_hour > 23 || input.digest_minute > 59 {
+            bail!("digest_hour must be <= 23 and digest_minute must be <= 59");
+        }
         let rule = WatchRule {
             id: Uuid::new_v4().to_string(),
             group_name: group_name.to_string(),
             recipient_email: input.recipient_email.trim().to_string(),
             tracking_description: tracking_description.to_string(),
-            digest_hour: input.digest_hour.min(23),
-            digest_minute: input.digest_minute.min(59),
+            digest_hour: input.digest_hour,
+            digest_minute: input.digest_minute,
             enabled: true,
             created_at: Utc::now(),
         };
@@ -325,9 +328,12 @@ impl Storage {
         if group_name.is_empty() || tracking_description.is_empty() {
             bail!("group_name and tracking_description cannot be empty");
         }
+        if input.digest_hour > 23 || input.digest_minute > 59 {
+            bail!("digest_hour must be <= 23 and digest_minute must be <= 59");
+        }
         let recipient_email = input.recipient_email.trim();
-        let digest_hour = input.digest_hour.min(23);
-        let digest_minute = input.digest_minute.min(59);
+        let digest_hour = input.digest_hour;
+        let digest_minute = input.digest_minute;
 
         let conn = self.lock_conn()?;
         let affected = conn.execute(
@@ -808,6 +814,24 @@ mod tests {
         });
         assert!(res.is_err());
 
+        let res = store.add_rule(NewWatchRule {
+            group_name: "Valid Group".into(),
+            recipient_email: "test@example.com".into(),
+            tracking_description: "valid desc".into(),
+            digest_hour: 24,
+            digest_minute: 0,
+        });
+        assert!(res.is_err());
+
+        let res = store.add_rule(NewWatchRule {
+            group_name: "Valid Group".into(),
+            recipient_email: "test@example.com".into(),
+            tracking_description: "valid desc".into(),
+            digest_hour: 20,
+            digest_minute: 60,
+        });
+        assert!(res.is_err());
+
         Ok(())
     }
 
@@ -889,6 +913,12 @@ mod tests {
         assert!(store.update_rule(&rule.id, test_input.clone()).is_err());
         test_input.group_name = "Group".into();
         test_input.tracking_description = "".into();
+        assert!(store.update_rule(&rule.id, test_input.clone()).is_err());
+        test_input.tracking_description = "desc".into();
+        test_input.digest_hour = 24;
+        assert!(store.update_rule(&rule.id, test_input.clone()).is_err());
+        test_input.digest_hour = 22;
+        test_input.digest_minute = 60;
         assert!(store.update_rule(&rule.id, test_input).is_err());
 
         // Unknown id returns None
