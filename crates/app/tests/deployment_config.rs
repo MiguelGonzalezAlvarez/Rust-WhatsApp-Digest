@@ -1,7 +1,7 @@
 use std::path::Path;
 
 #[test]
-fn test_dockerignore_excludes_critical_artifacts_and_secrets() {
+fn test_docker_ignore_exclusions() {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let root_dir = Path::new(manifest_dir)
         .parent()
