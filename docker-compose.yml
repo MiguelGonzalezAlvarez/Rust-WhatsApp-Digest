@@ -8,8 +8,10 @@ services:
       - "127.0.0.1:3742:3742"
     volumes:
       - ./data:/data
+    env_file:
+      - path: .env
+        required: false
     environment:
       - RUST_LOG=info
       # Required when running --server in Docker (unless --allow-unauthenticated is passed)
       - RWD_ACCESS_TOKEN=${RWD_ACCESS_TOKEN:-}
-

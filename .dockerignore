@@ -1,0 +1,16 @@
+# Target build artifacts
+target/
+
+# Version control
+.git/
+
+# Local databases and runtime data
+data/
+*.db*
+*.db-shm
+*.db-wal
+
+# Local environment secrets
+.env
+.env*
+!.env.example
