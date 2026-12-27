@@ -5,10 +5,14 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.cargo/bin/whatsapp-digest --no-browser
+ExecStart=%h/.cargo/bin/whatsapp-digest --no-browser --no-tray
 Restart=on-failure
 RestartSec=10
 Environment=RUST_LOG=info,whatsapp_rust=warn
+EnvironmentFile=-%h/.config/rust-whatsapp-digest/env
+EnvironmentFile=-%h/.config/rust-whatsapp-digest/.env
+NoNewPrivileges=yes
+PrivateTmp=yes
 
 [Install]
 WantedBy=default.target
