@@ -355,6 +355,11 @@
             <p class="meta">Generando código QR...</p>
           </div>
           <p class="meta" style="margin-top:10px;">En tu móvil: <strong>WhatsApp</strong> → <strong>Dispositivos vinculados</strong> → <strong>Vincular un dispositivo</strong>.</p>
+          <div class="wa-actions" style="margin-top:14px; display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+            <button type="button" id="wa-reconnect-btn" class="secondary" style="margin-top:0; padding:7px 13px; font-size:0.82rem;">Reintentar conexión</button>
+            <button type="button" id="wa-unlink-btn" class="danger" style="margin-top:0; padding:7px 13px; font-size:0.82rem;">Desvincular WhatsApp</button>
+          </div>
+          <div id="wa-action-toast" class="toast" role="status" aria-live="polite"></div>
         </div>
 
         <div class="card">
@@ -744,6 +749,24 @@
         }
       }
       lastConnectionState = c.state;
+
+      const waReconnectBtn = document.getElementById('wa-reconnect-btn');
+      const waUnlinkBtn = document.getElementById('wa-unlink-btn');
+      if (waReconnectBtn && waUnlinkBtn) {
+        if (c.state === 'connected') {
+          waReconnectBtn.textContent = 'Reconectar';
+          waUnlinkBtn.textContent = 'Desvincular WhatsApp';
+        } else if (c.state === 'error') {
+          waReconnectBtn.textContent = 'Reintentar conexión';
+          waUnlinkBtn.textContent = 'Desvincular y limpiar sesión';
+        } else if (c.state === 'awaiting_qr') {
+          waReconnectBtn.textContent = 'Refrescar QR';
+          waUnlinkBtn.textContent = 'Limpiar sesión';
+        } else {
+          waReconnectBtn.textContent = 'Reintentar conexión';
+          waUnlinkBtn.textContent = 'Desvincular WhatsApp';
+        }
+      }
 
       const groups = data.known_groups || [];
       const groupsJson = JSON.stringify(groups);
@@ -1426,6 +1449,59 @@
       } finally {
         btn.disabled = false;
       }
+    }
+
+    const waReconnectBtn = document.getElementById('wa-reconnect-btn');
+    if (waReconnectBtn) {
+      waReconnectBtn.addEventListener('click', async function () {
+        const prevText = waReconnectBtn.textContent;
+        waReconnectBtn.disabled = true;
+        waReconnectBtn.textContent = 'Reconectando...';
+        setToast('wa-action-toast', 'Solicitando reconexión con WhatsApp...');
+        try {
+          const res = await fetch('/api/whatsapp/reconnect', { method: 'POST' });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            setToast('wa-action-toast', data.error || 'Error al reconectar WhatsApp.', true);
+          } else {
+            setToast('wa-action-toast', data.message || 'Reconexión iniciada.');
+            await refreshStatus();
+          }
+        } catch (err) {
+          setToast('wa-action-toast', 'Error de red al reconectar con WhatsApp.', true);
+        } finally {
+          waReconnectBtn.disabled = false;
+          waReconnectBtn.textContent = prevText;
+        }
+      });
+    }
+
+    const waUnlinkBtn = document.getElementById('wa-unlink-btn');
+    if (waUnlinkBtn) {
+      waUnlinkBtn.addEventListener('click', async function () {
+        if (!confirm('¿Estás seguro de que deseas desvincular WhatsApp? Se cerrará la sesión actual, se eliminarán los datos de conexión y se generará un nuevo código QR para escanear.')) {
+          return;
+        }
+        const prevText = waUnlinkBtn.textContent;
+        waUnlinkBtn.disabled = true;
+        waUnlinkBtn.textContent = 'Desvinculando...';
+        setToast('wa-action-toast', 'Desvinculando sesión de WhatsApp...');
+        try {
+          const res = await fetch('/api/whatsapp/logout', { method: 'POST' });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            setToast('wa-action-toast', data.error || 'Error al desvincular sesión.', true);
+          } else {
+            setToast('wa-action-toast', data.message || 'Sesión desvinculada. Generando nuevo QR...');
+            await refreshStatus();
+          }
+        } catch (err) {
+          setToast('wa-action-toast', 'Error de red al desvincular WhatsApp.', true);
+        } finally {
+          waUnlinkBtn.disabled = false;
+          waUnlinkBtn.textContent = prevText;
+        }
+      });
     }
 
     initEventStream();

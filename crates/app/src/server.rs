@@ -132,6 +132,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(index_page))
         .route("/api/status", get(get_status))
         .route("/api/events", get(get_events))
+        .route("/api/whatsapp/reconnect", post(whatsapp_reconnect))
+        .route("/api/whatsapp/logout", post(whatsapp_logout))
+        .route("/api/whatsapp/unlink", post(whatsapp_logout))
         .route("/api/rules", get(list_rules).post(create_rule))
         .route("/api/rules/{id}", put(update_rule).delete(delete_rule))
         .route("/api/rules/{id}/toggle", post(toggle_rule))
@@ -487,6 +490,38 @@ async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
         connection: state.bridge.status(),
         known_groups,
     })
+}
+
+#[derive(Serialize)]
+struct WhatsAppActionResponse {
+    ok: bool,
+    message: String,
+}
+
+async fn whatsapp_reconnect(
+    State(state): State<AppState>,
+) -> Result<Json<WhatsAppActionResponse>, (StatusCode, Json<ApiError>)> {
+    state.bridge.reconnect().await.map_err(internal_error)?;
+
+    Ok(Json(WhatsAppActionResponse {
+        ok: true,
+        message: "Reconexión con WhatsApp iniciada".to_string(),
+    }))
+}
+
+async fn whatsapp_logout(
+    State(state): State<AppState>,
+) -> Result<Json<WhatsAppActionResponse>, (StatusCode, Json<ApiError>)> {
+    state
+        .bridge
+        .unlink_session()
+        .await
+        .map_err(internal_error)?;
+
+    Ok(Json(WhatsAppActionResponse {
+        ok: true,
+        message: "Sesión de WhatsApp desvinculada. Se generará un nuevo código QR.".to_string(),
+    }))
 }
 
 async fn get_events(
@@ -1282,6 +1317,134 @@ mod tests {
         assert!(html.contains("lastQrSvg"));
         assert!(html.contains("initEventStream()"));
         assert!(!html.contains("setInterval(refreshStatus, 2500)"));
+    }
+
+    #[tokio::test]
+    async fn index_page_contains_whatsapp_reconnect_and_unlink_controls() {
+        let (app, _notifier) = test_app();
+        let res = app
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let html = read_body_string(res).await;
+        assert!(html.contains("id=\"wa-reconnect-btn\""));
+        assert!(html.contains("id=\"wa-unlink-btn\""));
+        assert!(html.contains("id=\"wa-action-toast\""));
+        assert!(html.contains("/api/whatsapp/reconnect"));
+        assert!(html.contains("/api/whatsapp/logout"));
+        assert!(html.contains("Reintentar conexión"));
+        assert!(html.contains("Desvincular WhatsApp"));
+        assert!(html.contains("confirm('¿Estás seguro de que deseas desvincular WhatsApp?"));
+    }
+
+    #[tokio::test]
+    async fn whatsapp_reconnect_and_logout_endpoints_work() {
+        let (app, _) = test_app();
+
+        // 1. POST /api/whatsapp/reconnect
+        let res_reconnect = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/whatsapp/reconnect")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_reconnect.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&read_body_string(res_reconnect).await).unwrap();
+        assert_eq!(body["ok"], true);
+        assert!(body["message"].as_str().unwrap().contains("Reconexión"));
+
+        // 2. POST /api/whatsapp/logout
+        let res_logout = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/whatsapp/logout")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_logout.status(), StatusCode::OK);
+        let body_logout: Value = serde_json::from_str(&read_body_string(res_logout).await).unwrap();
+        assert_eq!(body_logout["ok"], true);
+        assert!(
+            body_logout["message"]
+                .as_str()
+                .unwrap()
+                .contains("desvinculada")
+        );
+
+        // 3. POST /api/whatsapp/unlink alias
+        let res_unlink = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/whatsapp/unlink")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_unlink.status(), StatusCode::OK);
+        let body_unlink: Value = serde_json::from_str(&read_body_string(res_unlink).await).unwrap();
+        assert_eq!(body_unlink["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn whatsapp_endpoints_enforce_auth_and_csrf() {
+        let (app_auth, _) = test_app_with_token("test-secret-token");
+
+        // 1. Unauthenticated requests are rejected
+        let res_unauth = app_auth
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/whatsapp/reconnect")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Authenticated requests with Bearer token succeed
+        let res_auth = app_auth
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/whatsapp/reconnect")
+                    .header("authorization", "Bearer test-secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_auth.status(), StatusCode::OK);
+
+        // 3. Cross-origin request rejected with 403 Forbidden
+        let res_csrf = app_auth
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/whatsapp/logout")
+                    .header("authorization", "Bearer test-secret-token")
+                    .header("origin", "http://evil.com")
+                    .header("host", "127.0.0.1:3742")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_csrf.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

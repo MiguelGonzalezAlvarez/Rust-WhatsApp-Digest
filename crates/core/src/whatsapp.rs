@@ -7,7 +7,7 @@ use anyhow::Result;
 use chrono::Utc;
 use qrcode::QrCode;
 use qrcode::render::svg;
-use tokio::sync::watch;
+use tokio::sync::{Notify, oneshot, watch};
 use tracing::{error, info, warn};
 use whatsapp_rust::prelude::*;
 
@@ -23,6 +23,10 @@ pub struct WhatsAppBridge {
     client: Arc<tokio::sync::Mutex<Option<Arc<Client>>>>,
     shutdown_tx: Arc<watch::Sender<bool>>,
     shutdown_rx: watch::Receiver<bool>,
+    session_db_path: Arc<std::sync::Mutex<Option<PathBuf>>>,
+    wake_notify: Arc<Notify>,
+    reconnect_requested: Arc<AtomicBool>,
+    unlink_requested: Arc<tokio::sync::Mutex<Option<oneshot::Sender<Result<()>>>>>,
     initial_backoff: Duration,
     max_backoff: Duration,
 }
@@ -44,6 +48,10 @@ impl WhatsAppBridge {
             client: Arc::new(tokio::sync::Mutex::new(None)),
             shutdown_tx: Arc::new(shutdown_tx),
             shutdown_rx,
+            session_db_path: Arc::new(std::sync::Mutex::new(None)),
+            wake_notify: Arc::new(Notify::new()),
+            reconnect_requested: Arc::new(AtomicBool::new(false)),
+            unlink_requested: Arc::new(tokio::sync::Mutex::new(None)),
             initial_backoff,
             max_backoff,
         }
@@ -59,6 +67,57 @@ impl WhatsAppBridge {
 
     pub fn set_status(&self, status: ConnectionStatus) {
         let _ = self.status_tx.send(status);
+    }
+
+    /// Triggers an immediate reconnection attempt.
+    /// If the background loop is in backoff sleep or waiting after logout, it wakes up and retries immediately.
+    /// If an active client is running, it stops the client instance to reconnect.
+    pub async fn reconnect(&self) -> Result<()> {
+        info!("Manual WhatsApp reconnection requested");
+        self.reconnect_requested.store(true, Ordering::SeqCst);
+        let client = self.client.lock().await.clone();
+        if let Some(client) = client {
+            let _ = client.shutdown().await;
+        }
+        self.wake_notify.notify_waiters();
+        self.set_status(ConnectionStatus::Connecting);
+        Ok(())
+    }
+
+    /// Disconnects from WhatsApp, deletes the local SQLite session credentials on disk,
+    /// and restarts the loop with an empty store to immediately emit a fresh pairing QR code.
+    pub async fn unlink_session(&self) -> Result<()> {
+        info!("Manual WhatsApp session unlink requested");
+        let is_spawned = self.session_db_path.lock().unwrap().is_some();
+        if !is_spawned {
+            self.set_status(ConnectionStatus::Disconnected);
+            return Ok(());
+        }
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        *self.unlink_requested.lock().await = Some(reply_tx);
+
+        let client = self.client.lock().await.clone();
+        if let Some(client) = client {
+            let _ = client.shutdown().await;
+        }
+        self.wake_notify.notify_waiters();
+
+        let wait_res = tokio::time::timeout(Duration::from_secs(5), reply_rx).await;
+        if wait_res.is_err()
+            && let Some(reply) = self.unlink_requested.lock().await.take()
+        {
+            let db_path = self.session_db_path.lock().unwrap().clone();
+            let res = if let Some(path) = db_path {
+                remove_sqlite_session_files(&path)
+            } else {
+                Ok(())
+            };
+            let _ = reply.send(res);
+        }
+
+        self.set_status(ConnectionStatus::Connecting);
+        Ok(())
     }
 
     /// Explicitly triggers graceful shutdown of the underlying WhatsApp client (if connected)
@@ -83,9 +142,13 @@ impl WhatsAppBridge {
         storage: Storage,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> tokio::task::JoinHandle<()> {
+        *self.session_db_path.lock().unwrap() = Some(session_db_path.clone());
         let status_tx = Arc::clone(&self.status_tx);
         let client_slot = Arc::clone(&self.client);
         let mut internal_shutdown_rx = self.shutdown_rx.clone();
+        let wake_notify = Arc::clone(&self.wake_notify);
+        let reconnect_requested = Arc::clone(&self.reconnect_requested);
+        let unlink_requested = Arc::clone(&self.unlink_requested);
         let initial_backoff = self.initial_backoff;
         let max_backoff = self.max_backoff;
 
@@ -100,8 +163,46 @@ impl WhatsAppBridge {
                     break;
                 }
                 if logged_out.load(Ordering::SeqCst) {
+                    warn!(
+                        "WhatsApp session explicitly logged out; waiting for user action (reconnect or unlink)"
+                    );
                     let _ = status_tx.send(ConnectionStatus::Disconnected);
-                    break;
+                    loop {
+                        if *shutdown_rx.borrow() || *internal_shutdown_rx.borrow() {
+                            break;
+                        }
+                        tokio::select! {
+                            _ = wake_notify.notified() => {
+                                break;
+                            }
+                            res = shutdown_rx.changed() => {
+                                if res.is_err() || *shutdown_rx.borrow() { break; }
+                            }
+                            res = internal_shutdown_rx.changed() => {
+                                if res.is_err() || *internal_shutdown_rx.borrow() { break; }
+                            }
+                        }
+                    }
+                    if *shutdown_rx.borrow() || *internal_shutdown_rx.borrow() {
+                        let _ = status_tx.send(ConnectionStatus::Disconnected);
+                        break;
+                    }
+                    if let Some(reply_tx) = unlink_requested.lock().await.take() {
+                        let res = remove_sqlite_session_files(&session_db_path);
+                        let _ = reply_tx.send(res);
+                        logged_out.store(false, Ordering::SeqCst);
+                        reconnect_requested.store(false, Ordering::SeqCst);
+                        current_backoff = initial_backoff;
+                        let _ = status_tx.send(ConnectionStatus::Connecting);
+                        continue;
+                    }
+                    if reconnect_requested.swap(false, Ordering::SeqCst) {
+                        logged_out.store(false, Ordering::SeqCst);
+                        current_backoff = initial_backoff;
+                        let _ = status_tx.send(ConnectionStatus::Connecting);
+                        continue;
+                    }
+                    continue;
                 }
 
                 let _ = status_tx.send(ConnectionStatus::Connecting);
@@ -130,15 +231,31 @@ impl WhatsAppBridge {
                         let _ = status_tx.send(ConnectionStatus::Error {
                             message: format!("Error abriendo sesión WhatsApp: {err}"),
                         });
-                        if wait_for_backoff_or_shutdown(
+                        if wait_for_backoff_or_shutdown_or_wake(
                             current_backoff,
                             &mut shutdown_rx,
                             &mut internal_shutdown_rx,
+                            &wake_notify,
                         )
                         .await
                         {
                             let _ = status_tx.send(ConnectionStatus::Disconnected);
                             break;
+                        }
+                        if let Some(reply_tx) = unlink_requested.lock().await.take() {
+                            let res = remove_sqlite_session_files(&session_db_path);
+                            let _ = reply_tx.send(res);
+                            logged_out.store(false, Ordering::SeqCst);
+                            reconnect_requested.store(false, Ordering::SeqCst);
+                            current_backoff = initial_backoff;
+                            let _ = status_tx.send(ConnectionStatus::Connecting);
+                            continue;
+                        }
+                        if reconnect_requested.swap(false, Ordering::SeqCst) {
+                            logged_out.store(false, Ordering::SeqCst);
+                            current_backoff = initial_backoff;
+                            let _ = status_tx.send(ConnectionStatus::Connecting);
+                            continue;
                         }
                         current_backoff = (current_backoff * 2).min(max_backoff);
                         continue;
@@ -313,13 +430,22 @@ impl WhatsAppBridge {
                         let mut wait_ext_shutdown = shutdown_rx.clone();
                         let mut wait_int_shutdown = internal_shutdown_rx.clone();
                         let shutdown_client = client.clone();
+                        let monitor_wake = wake_notify.clone();
                         let shutdown_monitor = tokio::spawn(async move {
                             tokio::select! {
-                                _ = wait_for_shutdown_flag(&mut wait_ext_shutdown) => {}
-                                _ = wait_for_shutdown_flag(&mut wait_int_shutdown) => {}
+                                _ = wait_for_shutdown_flag(&mut wait_ext_shutdown) => {
+                                    info!("WhatsApp bridge received shutdown signal; stopping client");
+                                    let _ = shutdown_client.shutdown().await;
+                                }
+                                _ = wait_for_shutdown_flag(&mut wait_int_shutdown) => {
+                                    info!("WhatsApp bridge received shutdown signal; stopping client");
+                                    let _ = shutdown_client.shutdown().await;
+                                }
+                                _ = monitor_wake.notified() => {
+                                    info!("WhatsApp bridge received wake signal while running; stopping client to restart/unlink");
+                                    let _ = shutdown_client.shutdown().await;
+                                }
                             }
-                            info!("WhatsApp bridge received shutdown signal; stopping client");
-                            let _ = shutdown_client.shutdown().await;
                         });
 
                         let reason = bot.run().await;
@@ -329,6 +455,29 @@ impl WhatsAppBridge {
 
                         if backoff_reset.swap(false, Ordering::SeqCst) {
                             current_backoff = initial_backoff;
+                        }
+
+                        if let Some(reply_tx) = unlink_requested.lock().await.take() {
+                            info!(
+                                "WhatsApp session unlink requested while bot running; purging SQLite session database files"
+                            );
+                            let res = remove_sqlite_session_files(&session_db_path);
+                            let _ = reply_tx.send(res);
+                            logged_out.store(false, Ordering::SeqCst);
+                            reconnect_requested.store(false, Ordering::SeqCst);
+                            current_backoff = initial_backoff;
+                            let _ = status_tx.send(ConnectionStatus::Connecting);
+                            continue;
+                        }
+
+                        if reconnect_requested.swap(false, Ordering::SeqCst) {
+                            info!(
+                                "WhatsApp reconnect requested while bot running; attempting connection immediately"
+                            );
+                            logged_out.store(false, Ordering::SeqCst);
+                            current_backoff = initial_backoff;
+                            let _ = status_tx.send(ConnectionStatus::Connecting);
+                            continue;
                         }
 
                         if *shutdown_rx.borrow()
@@ -341,10 +490,45 @@ impl WhatsAppBridge {
 
                         if logged_out.load(Ordering::SeqCst) || is_terminal_logout(&reason) {
                             warn!(
-                                "WhatsApp session explicitly logged out or unlinked; stopping reconnect loop"
+                                "WhatsApp session explicitly logged out or unlinked; waiting for user action (reconnect or unlink)"
                             );
                             let _ = status_tx.send(ConnectionStatus::Disconnected);
-                            break;
+                            loop {
+                                if *shutdown_rx.borrow() || *internal_shutdown_rx.borrow() {
+                                    break;
+                                }
+                                tokio::select! {
+                                    _ = wake_notify.notified() => {
+                                        break;
+                                    }
+                                    res = shutdown_rx.changed() => {
+                                        if res.is_err() || *shutdown_rx.borrow() { break; }
+                                    }
+                                    res = internal_shutdown_rx.changed() => {
+                                        if res.is_err() || *internal_shutdown_rx.borrow() { break; }
+                                    }
+                                }
+                            }
+                            if *shutdown_rx.borrow() || *internal_shutdown_rx.borrow() {
+                                let _ = status_tx.send(ConnectionStatus::Disconnected);
+                                break;
+                            }
+                            if let Some(reply_tx) = unlink_requested.lock().await.take() {
+                                let res = remove_sqlite_session_files(&session_db_path);
+                                let _ = reply_tx.send(res);
+                                logged_out.store(false, Ordering::SeqCst);
+                                reconnect_requested.store(false, Ordering::SeqCst);
+                                current_backoff = initial_backoff;
+                                let _ = status_tx.send(ConnectionStatus::Connecting);
+                                continue;
+                            }
+                            if reconnect_requested.swap(false, Ordering::SeqCst) {
+                                logged_out.store(false, Ordering::SeqCst);
+                                current_backoff = initial_backoff;
+                                let _ = status_tx.send(ConnectionStatus::Connecting);
+                                continue;
+                            }
+                            continue;
                         }
 
                         let _ = status_tx.send(ConnectionStatus::Disconnected);
@@ -353,15 +537,31 @@ impl WhatsAppBridge {
                             current_backoff.as_secs()
                         );
 
-                        if wait_for_backoff_or_shutdown(
+                        if wait_for_backoff_or_shutdown_or_wake(
                             current_backoff,
                             &mut shutdown_rx,
                             &mut internal_shutdown_rx,
+                            &wake_notify,
                         )
                         .await
                         {
                             let _ = status_tx.send(ConnectionStatus::Disconnected);
                             break;
+                        }
+
+                        if let Some(reply_tx) = unlink_requested.lock().await.take() {
+                            let res = remove_sqlite_session_files(&session_db_path);
+                            let _ = reply_tx.send(res);
+                            logged_out.store(false, Ordering::SeqCst);
+                            reconnect_requested.store(false, Ordering::SeqCst);
+                            current_backoff = initial_backoff;
+                            let _ = status_tx.send(ConnectionStatus::Connecting);
+                            continue;
+                        }
+                        if reconnect_requested.swap(false, Ordering::SeqCst) {
+                            current_backoff = initial_backoff;
+                            let _ = status_tx.send(ConnectionStatus::Connecting);
+                            continue;
                         }
 
                         current_backoff = (current_backoff * 2).min(max_backoff);
@@ -372,15 +572,31 @@ impl WhatsAppBridge {
                             message: format!("No se pudo iniciar cliente WhatsApp: {err}"),
                         });
 
-                        if wait_for_backoff_or_shutdown(
+                        if wait_for_backoff_or_shutdown_or_wake(
                             current_backoff,
                             &mut shutdown_rx,
                             &mut internal_shutdown_rx,
+                            &wake_notify,
                         )
                         .await
                         {
                             let _ = status_tx.send(ConnectionStatus::Disconnected);
                             break;
+                        }
+
+                        if let Some(reply_tx) = unlink_requested.lock().await.take() {
+                            let res = remove_sqlite_session_files(&session_db_path);
+                            let _ = reply_tx.send(res);
+                            logged_out.store(false, Ordering::SeqCst);
+                            reconnect_requested.store(false, Ordering::SeqCst);
+                            current_backoff = initial_backoff;
+                            let _ = status_tx.send(ConnectionStatus::Connecting);
+                            continue;
+                        }
+                        if reconnect_requested.swap(false, Ordering::SeqCst) {
+                            current_backoff = initial_backoff;
+                            let _ = status_tx.send(ConnectionStatus::Connecting);
+                            continue;
                         }
 
                         current_backoff = (current_backoff * 2).min(max_backoff);
@@ -399,19 +615,53 @@ async fn wait_for_shutdown_flag(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-async fn wait_for_backoff_or_shutdown(
+async fn wait_for_backoff_or_shutdown_or_wake(
     backoff: Duration,
     ext_rx: &mut watch::Receiver<bool>,
     int_rx: &mut watch::Receiver<bool>,
+    wake: &Notify,
 ) -> bool {
     if *ext_rx.borrow() || *int_rx.borrow() {
         return true;
     }
     tokio::select! {
         _ = tokio::time::sleep(backoff) => false,
-        _ = ext_rx.changed() => *ext_rx.borrow(),
-        _ = int_rx.changed() => *int_rx.borrow(),
+        res = ext_rx.changed() => {
+            res.is_err() || *ext_rx.borrow()
+        }
+        res = int_rx.changed() => {
+            res.is_err() || *int_rx.borrow()
+        }
+        _ = wake.notified() => false,
     }
+}
+
+/// Safely deletes SQLite session files (main database, WAL, SHM, and rollback journal)
+/// from disk when unlinking a WhatsApp multi-device session.
+pub fn remove_sqlite_session_files(db_path: &std::path::Path) -> Result<()> {
+    let path_str = db_path.to_string_lossy();
+    let candidates = [
+        db_path.to_path_buf(),
+        PathBuf::from(format!("{path_str}-wal")),
+        PathBuf::from(format!("{path_str}-shm")),
+        PathBuf::from(format!("{path_str}-journal")),
+    ];
+    for path in &candidates {
+        if path.exists() {
+            if let Err(err) = std::fs::remove_file(path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    warn!(
+                        "Failed to remove WhatsApp session file {}: {err}",
+                        path.display()
+                    );
+                    return Err(err.into());
+                }
+            } else {
+                info!("Removed WhatsApp session file: {}", path.display());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Identifies whether a bot completion reason indicates an explicit unpairing/logout.
@@ -725,5 +975,94 @@ mod tests {
         let fallback_neg = resolve_message_timestamp(-1000);
         let after_neg = Utc::now();
         assert!(fallback_neg >= before_neg && fallback_neg <= after_neg);
+    }
+
+    #[test]
+    fn test_remove_sqlite_session_files() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let db = temp_dir.path().join("wa.db");
+        let wal = temp_dir.path().join("wa.db-wal");
+        let shm = temp_dir.path().join("wa.db-shm");
+        let journal = temp_dir.path().join("wa.db-journal");
+
+        std::fs::write(&db, b"sqlite")?;
+        std::fs::write(&wal, b"wal")?;
+        std::fs::write(&shm, b"shm")?;
+        std::fs::write(&journal, b"journal")?;
+
+        assert!(db.exists());
+        assert!(wal.exists());
+        assert!(shm.exists());
+        assert!(journal.exists());
+
+        remove_sqlite_session_files(&db)?;
+
+        assert!(!db.exists());
+        assert!(!wal.exists());
+        assert!(!shm.exists());
+        assert!(!journal.exists());
+
+        // Repeated call on deleted files should be idempotent and succeed
+        remove_sqlite_session_files(&db)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bridge_reconnect_resets_backoff_and_triggers_connecting() -> Result<()> {
+        let storage = Storage::open_in_memory()?;
+        let bridge =
+            WhatsAppBridge::with_backoff(Duration::from_millis(10), Duration::from_millis(50));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let temp_dir = tempfile::tempdir()?;
+        let db_path = temp_dir.path().join("wa_session.db");
+
+        let handle = bridge.spawn(db_path, storage, shutdown_rx);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        bridge.reconnect().await?;
+        assert_eq!(bridge.status(), ConnectionStatus::Connecting);
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bridge_unlink_purges_session_files_and_resets_status() -> Result<()> {
+        let storage = Storage::open_in_memory()?;
+        let bridge =
+            WhatsAppBridge::with_backoff(Duration::from_millis(10), Duration::from_millis(50));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let temp_dir = tempfile::tempdir()?;
+        let db_path = temp_dir.path().join("wa_session.db");
+        std::fs::write(&db_path, b"test-credentials")?;
+        assert!(db_path.exists());
+
+        let handle = bridge.spawn(db_path.clone(), storage, shutdown_rx);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        bridge.unlink_session().await?;
+        assert_eq!(bridge.status(), ConnectionStatus::Connecting);
+        assert!(
+            !db_path.exists(),
+            "Session file should be removed on unlink"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bridge_reconnect_and_unlink_when_not_spawned() -> Result<()> {
+        let bridge = WhatsAppBridge::new();
+        assert_eq!(bridge.status(), ConnectionStatus::Disconnected);
+
+        bridge.reconnect().await?;
+        assert_eq!(bridge.status(), ConnectionStatus::Connecting);
+
+        bridge.unlink_session().await?;
+        assert_eq!(bridge.status(), ConnectionStatus::Disconnected);
+        Ok(())
     }
 }
