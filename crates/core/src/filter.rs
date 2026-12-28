@@ -27,6 +27,117 @@ impl FilteredBatch {
     }
 }
 
+const FILLER_WORDS: &[&str] = &[
+    "ok",
+    "okay",
+    "okey",
+    "vale",
+    "valee",
+    "si",
+    "sí",
+    "no",
+    "nop",
+    "nope",
+    "yep",
+    "yup",
+    "gracias",
+    "graciass",
+    "muchas gracias",
+    "thanks",
+    "thx",
+    "ty",
+    "buenas",
+    "buenos",
+    "hola",
+    "buenos dias",
+    "buenos días",
+    "buenas noches",
+    "buenas tardes",
+    "jaja",
+    "jajaja",
+    "jajajaja",
+    "jeje",
+    "jejeje",
+    "xd",
+    "lol",
+    "lmao",
+    "brutal",
+    "genial",
+    "perfecto",
+    "guay",
+    "bien",
+    "top",
+    "nice",
+    "cool",
+    "dale",
+    "hecho",
+    "listo",
+    "eso",
+];
+
+/// Returns true if a single token represents laughter or laughter emotes (e.g. "jajaja", "hahaha", "xddd").
+fn is_laughter_token(s: &str) -> bool {
+    // 1. "xd" variations: contains only 'x' and 'd' with at least one of each (e.g. "xd", "xdd", "xddd", "xdxd").
+    if s.len() >= 2 && s.chars().all(|c| c == 'x' || c == 'd') && s.contains('x') && s.contains('d')
+    {
+        return true;
+    }
+
+    // 2. J-laughter: Spanish laughter consists of at least two 'j' characters interspersed with vowels.
+    // Real Spanish words containing 'j' and vowels have at most one 'j' (e.g. "ojo", "eje", "deja", "hoja").
+    let j_count = s.chars().filter(|&c| c == 'j').count();
+    if j_count >= 2
+        && s.chars()
+            .all(|c| matches!(c, 'j' | 'a' | 'e' | 'i' | 'o' | 'u'))
+    {
+        return true;
+    }
+
+    // 3. H-laughter: English/international laughter with at least two 'h' characters interspersed with vowels.
+    // Real words like "head", "dead", "ahead" have consonants like 'd', while words like "hijo" / "hoja" have 1 'h' and 1 'j'.
+    let h_count = s.chars().filter(|&c| c == 'h').count();
+    if h_count >= 2
+        && s.chars()
+            .all(|c| matches!(c, 'h' | 'a' | 'e' | 'i' | 'o' | 'u'))
+    {
+        return true;
+    }
+
+    // 4. Laughter with "xd" prefix/suffix (e.g. "jajajaxd", "hahaxd", "xddjaja").
+    let trimmed_xd = s.trim_matches(|c| c == 'x' || c == 'd');
+    if !trimmed_xd.is_empty() && trimmed_xd != s {
+        let t_j = trimmed_xd.chars().filter(|&c| c == 'j').count();
+        let t_h = trimmed_xd.chars().filter(|&c| c == 'h').count();
+        if (t_j >= 2
+            && trimmed_xd
+                .chars()
+                .all(|c| matches!(c, 'j' | 'a' | 'e' | 'i' | 'o' | 'u')))
+            || (t_h >= 2
+                && trimmed_xd
+                    .chars()
+                    .all(|c| matches!(c, 'h' | 'a' | 'e' | 'i' | 'o' | 'u')))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Returns true if an individual token is noise (filler word, laughter, or ultra-short 1-2 char word).
+fn is_single_token_noise(token: &str) -> bool {
+    if FILLER_WORDS.contains(&token) {
+        return true;
+    }
+    if is_laughter_token(token) {
+        return true;
+    }
+    if token.chars().count() <= 2 && !token.chars().any(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    false
+}
+
 /// Deterministic zero-token noise classifier for Spanish & English filler chat.
 pub fn is_noise_message(raw: &str) -> bool {
     let trimmed = raw.trim();
@@ -39,73 +150,31 @@ pub fn is_noise_message(raw: &str) -> bool {
         .filter(|c| c.is_alphanumeric() || c.is_whitespace())
         .collect::<String>()
         .to_lowercase();
-    let normalized = cleaned.trim();
 
-    if normalized.is_empty() {
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    if words.is_empty() {
         // Pure emoji/punctuation message
         return true;
     }
 
-    const FILLER_WORDS: &[&str] = &[
-        "ok",
-        "okay",
-        "okey",
-        "vale",
-        "valee",
-        "si",
-        "sí",
-        "no",
-        "nop",
-        "nope",
-        "yep",
-        "yup",
-        "gracias",
-        "graciass",
-        "thanks",
-        "thx",
-        "ty",
-        "buenas",
-        "hola",
-        "buenos dias",
-        "buenos días",
-        "buenas noches",
-        "buenas tardes",
-        "jaja",
-        "jajaja",
-        "jajajaja",
-        "jeje",
-        "jejeje",
-        "xd",
-        "lol",
-        "lmao",
-        "brutal",
-        "genial",
-        "perfecto",
-        "guay",
-        "bien",
-        "top",
-        "nice",
-        "cool",
-        "dale",
-        "hecho",
-        "listo",
-        "eso",
-    ];
+    let normalized = words.join(" ");
 
-    if FILLER_WORDS.contains(&normalized) {
+    // 1. Direct match in FILLER_WORDS (handles single words and multi-space phrases like "buenos dias", "buenas noches")
+    if FILLER_WORDS.contains(&normalized.as_str()) {
         return true;
     }
 
-    // Repeated laughter like "jajajajajaja" or "hahahaha"
-    if normalized.len() >= 4
-        && normalized
-            .chars()
-            .all(|c| matches!(c, 'j' | 'a' | 'e' | 'h' | 'x' | 'd'))
-    {
+    // 2. Whole-message laughter check (e.g. "jajajajajaja", "hahahaha", "xdxdxd", "jajajaxd")
+    if is_laughter_token(&normalized) {
         return true;
     }
 
-    // Ultra-short 1-2 character messages without digits (e.g. "k", "ya")
+    // 3. Composite filler/laughter messages where every word is individual noise (e.g. "jaja xd", "ok gracias", "hola buenas")
+    if words.len() > 1 && words.iter().all(|w| is_single_token_noise(w)) {
+        return true;
+    }
+
+    // 4. Ultra-short 1-2 character messages without digits (e.g. "k", "ya")
     if normalized.chars().count() <= 2 && !normalized.chars().any(|c| c.is_ascii_digit()) {
         return true;
     }
@@ -173,10 +242,11 @@ pub fn prepare_digest_input(messages: &[StoredMessage]) -> FilteredBatch {
     let mut kept = Vec::new();
     let mut used_chars = 0usize;
     for line in lines.into_iter().rev() {
-        if used_chars + line.len() + 1 > MAX_COMPACT_CHARS {
+        let line_chars = line.chars().count();
+        if used_chars + line_chars + 1 > MAX_COMPACT_CHARS {
             break;
         }
-        used_chars += line.len() + 1;
+        used_chars += line_chars + 1;
         kept.push(line);
     }
     kept.reverse();
@@ -262,5 +332,87 @@ mod tests {
         assert_eq!(batch.polls[0].sender, "Pollster Boss");
         assert!(batch.compact_transcript.contains("[Hacker FakeSystem]:"));
         assert!(!batch.compact_transcript.contains("\nFakeSystem"));
+    }
+
+    #[test]
+    fn does_not_falsely_drop_real_words_with_laughter_letters() {
+        // Real Spanish and English words that contain letters in {j, a, e, h, x, d}
+        // must never be classified as laughter or noise.
+        assert!(!is_noise_message("deja"));
+        assert!(!is_noise_message("head"));
+        assert!(!is_noise_message("dead"));
+        assert!(!is_noise_message("edad"));
+        assert!(!is_noise_message("ahead"));
+        assert!(!is_noise_message("jade"));
+        assert!(!is_noise_message("hoja"));
+        assert!(!is_noise_message("hijo"));
+        assert!(!is_noise_message("hija"));
+        assert!(!is_noise_message("deja las llaves en la mesa"));
+    }
+
+    #[test]
+    fn detects_laughter_variations_as_noise() {
+        assert!(is_noise_message("jajaja"));
+        assert!(is_noise_message("jajajaja"));
+        assert!(is_noise_message("jajajajajajaja"));
+        assert!(is_noise_message("jeje"));
+        assert!(is_noise_message("jejeje"));
+        assert!(is_noise_message("jijiji"));
+        assert!(is_noise_message("jojojo"));
+        assert!(is_noise_message("haha"));
+        assert!(is_noise_message("hahaha"));
+        assert!(is_noise_message("hehehe"));
+        assert!(is_noise_message("hihihi"));
+        assert!(is_noise_message("hohoho"));
+        assert!(is_noise_message("xd"));
+        assert!(is_noise_message("xdd"));
+        assert!(is_noise_message("xddd"));
+        assert!(is_noise_message("xdxdxd"));
+        assert!(is_noise_message("jajajaxd"));
+        assert!(is_noise_message("hahaxd"));
+        assert!(is_noise_message("jaja xd"));
+    }
+
+    #[test]
+    fn detects_multi_space_greetings_and_composite_noise() {
+        assert!(is_noise_message("buenos   días"));
+        assert!(is_noise_message("buenos \t\n dias"));
+        assert!(is_noise_message("buenas    noches"));
+        assert!(is_noise_message("buenas    tardes"));
+        assert!(is_noise_message("buenos"));
+        assert!(is_noise_message("muchas gracias"));
+        assert!(is_noise_message("ok gracias"));
+        assert!(is_noise_message("hola buenas"));
+        assert!(is_noise_message("vale perfecto"));
+    }
+
+    #[test]
+    fn respects_utf8_char_budget_without_premature_byte_truncation() {
+        // Create 40 messages, each with 100 characters including multi-byte Spanish accents and emojis.
+        // Each line format is "[Carlos]: " (10 chars) + 90 chars text = 100 chars per line.
+        // 40 lines * 100 chars + 39 newlines = 4,039 characters.
+        // In UTF-8 bytes, each line is ~200 bytes, so 40 lines is ~8,000 bytes (> MAX_COMPACT_CHARS of 6,000).
+        // A byte-based check would have prematurely truncated at ~30 lines;
+        // a char-based check preserves all 40 lines.
+        let mut messages = Vec::new();
+        for i in 0..40 {
+            // "Reunión mañana con el comité técnico 🇪🇸🎉 [idx: 00]" (multi-byte accents and emojis)
+            let text = format!(
+                "Reunión mañana con el comité técnico 🇪🇸🎉 índice {} {}",
+                i,
+                "áéíóúñ".repeat(7)
+            );
+            messages.push(msg("Carlos", &text, false));
+        }
+
+        let batch = prepare_digest_input(&messages);
+        assert_eq!(batch.dropped_noise_messages, 0);
+
+        let kept_lines: Vec<&str> = batch.compact_transcript.lines().collect();
+        // All 40 lines should fit within the 6,000 character budget
+        assert_eq!(kept_lines.len(), 40);
+        assert!(batch.compact_transcript.chars().count() <= MAX_COMPACT_CHARS);
+        // Byte length strictly exceeds MAX_COMPACT_CHARS, demonstrating byte-vs-char correctness
+        assert!(batch.compact_transcript.len() > MAX_COMPACT_CHARS);
     }
 }
