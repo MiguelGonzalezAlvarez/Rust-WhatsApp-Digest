@@ -1334,8 +1334,8 @@ mod tests {
         assert!(html.contains("/api/whatsapp/reconnect"));
         assert!(html.contains("/api/whatsapp/logout"));
         assert!(html.contains("Reintentar conexión"));
-        assert!(html.contains("Desvincular WhatsApp"));
-        assert!(html.contains("confirm('¿Estás seguro de que deseas desvincular WhatsApp?"));
+        assert!(html.contains("¿Estás seguro de que deseas desvincular WhatsApp?"));
+        assert!(html.contains("confirm(confirmMessage)"));
     }
 
     #[tokio::test]

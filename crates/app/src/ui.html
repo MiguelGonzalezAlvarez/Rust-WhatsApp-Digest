@@ -1451,56 +1451,57 @@
       }
     }
 
+    async function triggerWhatsAppAction(btn, endpoint, loadingText, toastPending, toastSuccessFallback, toastErrorFallback, confirmMessage) {
+      if (confirmMessage && !confirm(confirmMessage)) {
+        return;
+      }
+      const prevText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = loadingText;
+      setToast('wa-action-toast', toastPending);
+      try {
+        const res = await fetch(endpoint, { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setToast('wa-action-toast', data.error || toastErrorFallback, true);
+        } else {
+          setToast('wa-action-toast', data.message || toastSuccessFallback);
+          await refreshStatus();
+        }
+      } catch (err) {
+        setToast('wa-action-toast', toastErrorFallback, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = prevText;
+      }
+    }
+
     const waReconnectBtn = document.getElementById('wa-reconnect-btn');
     if (waReconnectBtn) {
-      waReconnectBtn.addEventListener('click', async function () {
-        const prevText = waReconnectBtn.textContent;
-        waReconnectBtn.disabled = true;
-        waReconnectBtn.textContent = 'Reconectando...';
-        setToast('wa-action-toast', 'Solicitando reconexión con WhatsApp...');
-        try {
-          const res = await fetch('/api/whatsapp/reconnect', { method: 'POST' });
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok) {
-            setToast('wa-action-toast', data.error || 'Error al reconectar WhatsApp.', true);
-          } else {
-            setToast('wa-action-toast', data.message || 'Reconexión iniciada.');
-            await refreshStatus();
-          }
-        } catch (err) {
-          setToast('wa-action-toast', 'Error de red al reconectar con WhatsApp.', true);
-        } finally {
-          waReconnectBtn.disabled = false;
-          waReconnectBtn.textContent = prevText;
-        }
+      waReconnectBtn.addEventListener('click', () => {
+        triggerWhatsAppAction(
+          waReconnectBtn,
+          '/api/whatsapp/reconnect',
+          'Reconectando...',
+          'Solicitando reconexión con WhatsApp...',
+          'Reconexión iniciada.',
+          'Error al reconectar WhatsApp.'
+        );
       });
     }
 
     const waUnlinkBtn = document.getElementById('wa-unlink-btn');
     if (waUnlinkBtn) {
-      waUnlinkBtn.addEventListener('click', async function () {
-        if (!confirm('¿Estás seguro de que deseas desvincular WhatsApp? Se cerrará la sesión actual, se eliminarán los datos de conexión y se generará un nuevo código QR para escanear.')) {
-          return;
-        }
-        const prevText = waUnlinkBtn.textContent;
-        waUnlinkBtn.disabled = true;
-        waUnlinkBtn.textContent = 'Desvinculando...';
-        setToast('wa-action-toast', 'Desvinculando sesión de WhatsApp...');
-        try {
-          const res = await fetch('/api/whatsapp/logout', { method: 'POST' });
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok) {
-            setToast('wa-action-toast', data.error || 'Error al desvincular sesión.', true);
-          } else {
-            setToast('wa-action-toast', data.message || 'Sesión desvinculada. Generando nuevo QR...');
-            await refreshStatus();
-          }
-        } catch (err) {
-          setToast('wa-action-toast', 'Error de red al desvincular WhatsApp.', true);
-        } finally {
-          waUnlinkBtn.disabled = false;
-          waUnlinkBtn.textContent = prevText;
-        }
+      waUnlinkBtn.addEventListener('click', () => {
+        triggerWhatsAppAction(
+          waUnlinkBtn,
+          '/api/whatsapp/logout',
+          'Desvinculando...',
+          'Desvinculando sesión de WhatsApp...',
+          'Sesión desvinculada. Generando nuevo QR...',
+          'Error al desvincular WhatsApp.',
+          '¿Estás seguro de que deseas desvincular WhatsApp? Se cerrará la sesión actual, se eliminarán los datos de conexión y se generará un nuevo código QR para escanear.'
+        );
       });
     }
 
