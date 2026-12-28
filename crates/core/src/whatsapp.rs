@@ -156,6 +156,16 @@ impl WhatsAppBridge {
             let logged_out = Arc::new(AtomicBool::new(false));
             let backoff_reset = Arc::new(AtomicBool::new(false));
             let mut current_backoff = initial_backoff;
+            let loop_ctx = BridgeLoopContext {
+                initial_backoff,
+                max_backoff,
+                wake_notify: &wake_notify,
+                status_tx: &status_tx,
+                unlink_requested: &unlink_requested,
+                reconnect_requested: &reconnect_requested,
+                logged_out: &logged_out,
+                session_db_path: &session_db_path,
+            };
 
             loop {
                 if *shutdown_rx.borrow() || *internal_shutdown_rx.borrow() {
@@ -187,17 +197,7 @@ impl WhatsAppBridge {
                         let _ = status_tx.send(ConnectionStatus::Disconnected);
                         break;
                     }
-                    if handle_pending_bridge_action(
-                        &unlink_requested,
-                        &reconnect_requested,
-                        &logged_out,
-                        &status_tx,
-                        &session_db_path,
-                        &mut current_backoff,
-                        initial_backoff,
-                    )
-                    .await
-                    {
+                    if loop_ctx.handle_pending_action(&mut current_backoff).await {
                         continue;
                     }
                     continue;
@@ -229,31 +229,16 @@ impl WhatsAppBridge {
                         let _ = status_tx.send(ConnectionStatus::Error {
                             message: format!("Error abriendo sesión WhatsApp: {err}"),
                         });
-                        if wait_for_backoff_or_shutdown_or_wake(
-                            current_backoff,
-                            &mut shutdown_rx,
-                            &mut internal_shutdown_rx,
-                            &wake_notify,
-                        )
-                        .await
+                        if loop_ctx
+                            .wait_backoff_and_handle_actions(
+                                &mut current_backoff,
+                                &mut shutdown_rx,
+                                &mut internal_shutdown_rx,
+                            )
+                            .await
                         {
-                            let _ = status_tx.send(ConnectionStatus::Disconnected);
                             break;
                         }
-                        if handle_pending_bridge_action(
-                            &unlink_requested,
-                            &reconnect_requested,
-                            &logged_out,
-                            &status_tx,
-                            &session_db_path,
-                            &mut current_backoff,
-                            initial_backoff,
-                        )
-                        .await
-                        {
-                            continue;
-                        }
-                        current_backoff = (current_backoff * 2).min(max_backoff);
                         continue;
                     }
                 };
@@ -481,17 +466,7 @@ impl WhatsAppBridge {
                             break;
                         }
 
-                        if handle_pending_bridge_action(
-                            &unlink_requested,
-                            &reconnect_requested,
-                            &logged_out,
-                            &status_tx,
-                            &session_db_path,
-                            &mut current_backoff,
-                            initial_backoff,
-                        )
-                        .await
-                        {
+                        if loop_ctx.handle_pending_action(&mut current_backoff).await {
                             continue;
                         }
 
@@ -515,33 +490,16 @@ impl WhatsAppBridge {
                             current_backoff.as_secs()
                         );
 
-                        if wait_for_backoff_or_shutdown_or_wake(
-                            current_backoff,
-                            &mut shutdown_rx,
-                            &mut internal_shutdown_rx,
-                            &wake_notify,
-                        )
-                        .await
+                        if loop_ctx
+                            .wait_backoff_and_handle_actions(
+                                &mut current_backoff,
+                                &mut shutdown_rx,
+                                &mut internal_shutdown_rx,
+                            )
+                            .await
                         {
-                            let _ = status_tx.send(ConnectionStatus::Disconnected);
                             break;
                         }
-
-                        if handle_pending_bridge_action(
-                            &unlink_requested,
-                            &reconnect_requested,
-                            &logged_out,
-                            &status_tx,
-                            &session_db_path,
-                            &mut current_backoff,
-                            initial_backoff,
-                        )
-                        .await
-                        {
-                            continue;
-                        }
-
-                        current_backoff = (current_backoff * 2).min(max_backoff);
                     }
                     Err(err) => {
                         error!("failed to build WhatsApp bot: {err:#}");
@@ -549,33 +507,16 @@ impl WhatsAppBridge {
                             message: format!("No se pudo iniciar cliente WhatsApp: {err}"),
                         });
 
-                        if wait_for_backoff_or_shutdown_or_wake(
-                            current_backoff,
-                            &mut shutdown_rx,
-                            &mut internal_shutdown_rx,
-                            &wake_notify,
-                        )
-                        .await
+                        if loop_ctx
+                            .wait_backoff_and_handle_actions(
+                                &mut current_backoff,
+                                &mut shutdown_rx,
+                                &mut internal_shutdown_rx,
+                            )
+                            .await
                         {
-                            let _ = status_tx.send(ConnectionStatus::Disconnected);
                             break;
                         }
-
-                        if handle_pending_bridge_action(
-                            &unlink_requested,
-                            &reconnect_requested,
-                            &logged_out,
-                            &status_tx,
-                            &session_db_path,
-                            &mut current_backoff,
-                            initial_backoff,
-                        )
-                        .await
-                        {
-                            continue;
-                        }
-
-                        current_backoff = (current_backoff * 2).min(max_backoff);
                     }
                 }
             }
@@ -583,31 +524,62 @@ impl WhatsAppBridge {
     }
 }
 
-async fn handle_pending_bridge_action(
-    unlink_requested: &tokio::sync::Mutex<Option<oneshot::Sender<Result<()>>>>,
-    reconnect_requested: &AtomicBool,
-    logged_out: &AtomicBool,
-    status_tx: &watch::Sender<ConnectionStatus>,
-    session_db_path: &std::path::Path,
-    current_backoff: &mut Duration,
+struct BridgeLoopContext<'a> {
     initial_backoff: Duration,
-) -> bool {
-    if let Some(reply_tx) = unlink_requested.lock().await.take() {
-        let res = remove_sqlite_session_files(session_db_path);
-        let _ = reply_tx.send(res);
-        logged_out.store(false, Ordering::SeqCst);
-        reconnect_requested.store(false, Ordering::SeqCst);
-        *current_backoff = initial_backoff;
-        let _ = status_tx.send(ConnectionStatus::Connecting);
-        return true;
+    max_backoff: Duration,
+    wake_notify: &'a Notify,
+    status_tx: &'a watch::Sender<ConnectionStatus>,
+    unlink_requested: &'a tokio::sync::Mutex<Option<oneshot::Sender<Result<()>>>>,
+    reconnect_requested: &'a AtomicBool,
+    logged_out: &'a AtomicBool,
+    session_db_path: &'a std::path::Path,
+}
+
+impl<'a> BridgeLoopContext<'a> {
+    async fn handle_pending_action(&self, current_backoff: &mut Duration) -> bool {
+        if let Some(reply_tx) = self.unlink_requested.lock().await.take() {
+            let res = remove_sqlite_session_files(self.session_db_path);
+            let _ = reply_tx.send(res);
+            self.logged_out.store(false, Ordering::SeqCst);
+            self.reconnect_requested.store(false, Ordering::SeqCst);
+            *current_backoff = self.initial_backoff;
+            let _ = self.status_tx.send(ConnectionStatus::Connecting);
+            return true;
+        }
+        if self.reconnect_requested.swap(false, Ordering::SeqCst) {
+            self.logged_out.store(false, Ordering::SeqCst);
+            *current_backoff = self.initial_backoff;
+            let _ = self.status_tx.send(ConnectionStatus::Connecting);
+            return true;
+        }
+        false
     }
-    if reconnect_requested.swap(false, Ordering::SeqCst) {
-        logged_out.store(false, Ordering::SeqCst);
-        *current_backoff = initial_backoff;
-        let _ = status_tx.send(ConnectionStatus::Connecting);
-        return true;
+
+    async fn wait_backoff_and_handle_actions(
+        &self,
+        current_backoff: &mut Duration,
+        shutdown_rx: &mut watch::Receiver<bool>,
+        internal_shutdown_rx: &mut watch::Receiver<bool>,
+    ) -> bool {
+        if wait_for_backoff_or_shutdown_or_wake(
+            *current_backoff,
+            shutdown_rx,
+            internal_shutdown_rx,
+            self.wake_notify,
+        )
+        .await
+        {
+            let _ = self.status_tx.send(ConnectionStatus::Disconnected);
+            return true;
+        }
+
+        if self.handle_pending_action(current_backoff).await {
+            return false;
+        }
+
+        *current_backoff = (*current_backoff * 2).min(self.max_backoff);
+        false
     }
-    false
 }
 
 async fn wait_for_shutdown_flag(rx: &mut watch::Receiver<bool>) {
