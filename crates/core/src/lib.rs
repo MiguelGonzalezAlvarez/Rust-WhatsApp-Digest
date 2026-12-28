@@ -15,4 +15,4 @@ pub use pipeline::{
     calculate_retry_delay, is_permanent_error,
 };
 pub use storage::{DEFAULT_MESSAGE_RETENTION_DAYS, Storage};
-pub use whatsapp::WhatsAppBridge;
+pub use whatsapp::{WhatsAppBridge, remove_sqlite_session_files};
