@@ -1339,6 +1339,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn index_page_contains_accessible_stepper_and_sanitized_quick_fills() {
+        let (app, _notifier) = test_app();
+        let res = app
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let html = read_body_string(res).await;
+
+        // Accessible landmark and skip link
+        assert!(html.contains("class=\"skip-link\""));
+        assert!(html.contains("<main id=\"main-content\" class=\"container\">"));
+        assert!(html.contains("class=\"sr-only\""));
+
+        // Accessible dynamic stepper
+        assert!(html.contains("id=\"stepper-nav\""));
+        assert!(html.contains("id=\"stepper-list\""));
+        assert!(html.contains("id=\"step-pill-1\""));
+        assert!(html.contains("id=\"step-pill-2\""));
+        assert!(html.contains("id=\"step-pill-3\""));
+        assert!(html.contains("id=\"step-pill-4\""));
+        assert!(html.contains("updateStepper()"));
+        assert!(html.contains("aria-label=\"Flujo de configuración\""));
+
+        // Sanitized quick fills (no personal names)
+        assert!(!html.contains("Amigos de Muros"));
+        assert!(!html.contains("Iturraldes House Festival"));
+        assert!(html.contains("id=\"quick-fill-bar\""));
+        assert!(html.contains("role=\"group\""));
+        assert!(html.contains("aria-label=\"Accesos rápidos para añadir grupos\""));
+        assert!(html.contains("data-group=\"Amigos / Quedadas\""));
+        assert!(html.contains("data-group=\"Eventos / Viajes\""));
+        assert!(html.contains("placeholder=\"Ej: Amigos / Quedadas\""));
+
+        // Accessible labeling on edit inputs and buttons
+        assert!(html.contains("for=\"rule-edit-group-"));
+        assert!(html.contains("id=\"rule-edit-group-"));
+        assert!(html.contains("aria-label=\"${r.enabled ? 'Pausar' : 'Reanudar'} regla para "));
+        assert!(html.contains("id=\"smtp-presets\""));
+        assert!(html.contains("aria-labelledby=\"smtp-presets-label\""));
+    }
+
+    #[tokio::test]
     async fn whatsapp_reconnect_and_logout_endpoints_work() {
         let (app, _) = test_app();
 
