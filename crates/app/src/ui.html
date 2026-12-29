@@ -23,6 +23,38 @@
       --danger-border: #7f1d1d;
     }
     * { box-sizing: border-box; }
+    .skip-link {
+      position: absolute;
+      top: -50px;
+      left: 10px;
+      background: var(--accent);
+      color: #022c22;
+      padding: 8px 14px;
+      font-weight: 700;
+      border-radius: 6px;
+      z-index: 1000;
+      text-decoration: none;
+      transition: top 0.15s ease;
+    }
+    .skip-link:focus {
+      top: 10px;
+      outline: 2px solid #fff;
+    }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+    button:focus-visible, .chip:focus-visible, a:focus-visible, summary:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
     body {
       margin: 0;
       font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -50,13 +82,38 @@
     .badge.warn { color: var(--warn); border-color: #78350f; background: #451a03; }
     .badge.err { color: var(--danger); border-color: var(--danger-border); background: #2c0b0e; }
 
+    .stepper-nav { margin-bottom: 22px; }
     .stepper {
-      display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 22px;
+      list-style: none; padding: 0; margin: 0;
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px;
     }
     @media (max-width: 820px) { .stepper { grid-template-columns: repeat(2, 1fr); } }
     .step-pill {
       background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
       padding: 10px 12px; display: flex; align-items: center; gap: 10px; font-size: 0.84rem;
+      transition: border-color 0.2s ease, background 0.2s ease, box-shadow 0.2s ease;
+    }
+    .step-pill.completed {
+      border-color: #059669;
+      background: rgba(6, 78, 59, 0.25);
+    }
+    .step-pill.completed .step-num {
+      background: var(--accent);
+      color: #022c22;
+      border-color: var(--accent);
+    }
+    .step-pill.completed .step-desc {
+      color: #a7f3d0;
+    }
+    .step-pill.active {
+      border-color: var(--info);
+      background: rgba(56, 189, 248, 0.08);
+      box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);
+    }
+    .step-pill.active .step-num {
+      background: var(--info-soft);
+      color: #38bdf8;
+      border-color: #0284c7;
     }
     .step-num {
       width: 24px; height: 24px; border-radius: 50%; flex-shrink: 0;
@@ -253,7 +310,8 @@
   </style>
 </head>
 <body>
-  <div class="container">
+  <a href="#main-content" class="skip-link">Saltar al contenido principal</a>
+  <main id="main-content" class="container">
     <header>
       <div>
         <h1>Rust-WhatsApp-Digest</h1>
@@ -262,12 +320,26 @@
       <div id="conn-badge" class="badge warn">Conectando con WhatsApp...</div>
     </header>
 
-    <div class="stepper" aria-label="Flujo de configuración en 4 pasos">
-      <div class="step-pill"><span class="step-num">1</span><div><strong>Conecta Resend</strong><span>API Key gratis (3.000/mes)</span></div></div>
-      <div class="step-pill"><span class="step-num">2</span><div><strong>Añade un grupo</strong><span>Elige qué quieres detectar</span></div></div>
-      <div class="step-pill"><span class="step-num">3</span><div><strong>Vincula WhatsApp</strong><span>Escanea el QR en vivo</span></div></div>
-      <div class="step-pill"><span class="step-num">4</span><div><strong>Ajustes y pruebas</strong><span>Simula una encuesta real</span></div></div>
-    </div>
+    <nav aria-label="Flujo de configuración" id="stepper-nav" class="stepper-nav">
+      <ol class="stepper" id="stepper-list">
+        <li class="step-pill" id="step-pill-1" data-step="1">
+          <span class="step-num" id="step-num-1">1</span>
+          <div><strong>Canales de aviso</strong><span id="step-desc-1" class="step-desc">Resend o ntfy.sh</span></div>
+        </li>
+        <li class="step-pill" id="step-pill-2" data-step="2">
+          <span class="step-num" id="step-num-2">2</span>
+          <div><strong>Añade un grupo</strong><span id="step-desc-2" class="step-desc">Elige qué detectar</span></div>
+        </li>
+        <li class="step-pill" id="step-pill-3" data-step="3">
+          <span class="step-num" id="step-num-3">3</span>
+          <div><strong>Vincula WhatsApp</strong><span id="step-desc-3" class="step-desc">Escanea el QR en vivo</span></div>
+        </li>
+        <li class="step-pill" id="step-pill-4" data-step="4">
+          <span class="step-num" id="step-num-4">4</span>
+          <div><strong>Ajustes y pruebas</strong><span id="step-desc-4" class="step-desc">Simula una encuesta</span></div>
+        </li>
+      </ol>
+    </nav>
 
     <div id="step1-banner" class="status-banner hidden" role="status" aria-live="polite">
       <div id="step1-banner-text" class="status-banner-text"></div>
@@ -303,16 +375,16 @@
             <h2><span class="step-tag">Paso 2</span> Añadir grupo a vigilar</h2>
           </div>
           <p class="hint">Usa un acceso rápido o escribe el nombre exacto de cualquier grupo de WhatsApp.</p>
-          <div id="quick-fill-bar" class="quick-fills">
-            <button type="button" class="chip" data-group="Amigos de Muros" data-desc="Avísame si hablan de alguna cena, quedada o encuesta para votar asistencia.">+ Amigos de Muros</button>
-            <button type="button" class="chip" data-group="Iturraldes House Festival" data-desc="Avísame de fechas, encuestas de asistencia, entradas o logística del evento.">+ Iturraldes House Festival</button>
+          <div id="quick-fill-bar" class="quick-fills" role="group" aria-label="Accesos rápidos para añadir grupos">
+            <button type="button" class="chip" data-group="Amigos / Quedadas" data-desc="Avísame si hablan de alguna cena, quedada o encuesta para votar asistencia.">+ Amigos / Quedadas</button>
+            <button type="button" class="chip" data-group="Eventos / Viajes" data-desc="Avísame de fechas, encuestas de asistencia, entradas o logística del evento.">+ Eventos / Viajes</button>
             <button type="button" class="chip" data-group="Familia" data-desc="Avísame de comidas familiares, cumpleaños, viajes o cualquier encuesta.">+ Familia</button>
             <button type="button" class="chip" data-group="Trabajo / Equipo" data-desc="Avísame de reuniones importantes, fechas límite o votaciones de equipo.">+ Trabajo / Equipo</button>
           </div>
 
           <form id="rule-form">
             <label for="group-name">Nombre exacto del grupo de WhatsApp</label>
-            <input id="group-name" list="known-groups" placeholder="Ej: Amigos de Muros" required />
+            <input id="group-name" list="known-groups" placeholder="Ej: Amigos / Quedadas" required />
             <datalist id="known-groups"></datalist>
 
             <div class="row">
@@ -364,7 +436,7 @@
 
         <div class="card">
           <div class="card-header">
-            <h2><span class="step-tag">Paso 4</span> Ajustes avanzados y pruebas</h2>
+            <h2><span class="step-tag">Ajustes</span> Configuración del sistema y pruebas</h2>
           </div>
 
           <form id="settings-form">
@@ -404,8 +476,8 @@
             </div>
 
             <div id="smtp-section">
-              <label>Presets rápidos de SMTP gratuito</label>
-              <div id="smtp-presets" class="presets-bar">
+              <span id="smtp-presets-label" style="display:block;font-size:0.83rem;color:var(--muted);margin:11px 0 4px;font-weight:500;">Presets rápidos de SMTP gratuito</span>
+              <div id="smtp-presets" class="presets-bar" role="group" aria-labelledby="smtp-presets-label">
                 <button type="button" class="chip" data-preset="resend">Resend (3.000/mes gratis)</button>
                 <button type="button" class="chip" data-preset="brevo">Brevo (300/día gratis)</button>
                 <button type="button" class="chip" data-preset="gmail">Gmail (App Password)</button>
@@ -486,7 +558,7 @@
       </div>
       <div id="logs-list"><p class="meta">Todavía no se ha ejecutado ningún repaso.</p></div>
     </div>
-  </div>
+  </main>
 
   <script>
     function escapeHtml(value) {
@@ -548,10 +620,75 @@
 
     let currentSettings = null;
     let step1ManuallyExpanded = false;
+    let currentRules = [];
+    let currentConnectionState = null;
+    let currentLogsCount = 0;
 
     function isStep1Configured(s) {
       if (!s) return false;
       return Boolean(s.has_smtp_password) || s.notification_channel === 'ntfy';
+    }
+
+    function updateStepper() {
+      const step1Done = isStep1Configured(currentSettings);
+      const step2Done = Array.isArray(currentRules) && currentRules.length > 0;
+      const step3Done = currentConnectionState === 'connected';
+      const step4Done = currentLogsCount > 0;
+
+      const steps = [
+        {
+          num: 1,
+          done: step1Done,
+          doneDesc: currentSettings && currentSettings.notification_channel === 'ntfy' ? 'ntfy.sh configurado' : 'Resend configurado',
+          pendingDesc: 'Resend o ntfy.sh'
+        },
+        {
+          num: 2,
+          done: step2Done,
+          doneDesc: `${currentRules.length} grupo${currentRules.length === 1 ? '' : 's'} añadido${currentRules.length === 1 ? '' : 's'}`,
+          pendingDesc: 'Elige qué detectar'
+        },
+        {
+          num: 3,
+          done: step3Done,
+          doneDesc: 'WhatsApp conectado',
+          pendingDesc: 'Escanea el QR en vivo'
+        },
+        {
+          num: 4,
+          done: step4Done,
+          doneDesc: `${currentLogsCount} prueba${currentLogsCount === 1 ? '' : 's'}/repaso${currentLogsCount === 1 ? '' : 's'}`,
+          pendingDesc: 'Simula una encuesta'
+        }
+      ];
+
+      let firstIncompleteFound = false;
+
+      steps.forEach((st) => {
+        const pill = document.getElementById(`step-pill-${st.num}`);
+        const numEl = document.getElementById(`step-num-${st.num}`);
+        const descEl = document.getElementById(`step-desc-${st.num}`);
+        if (!pill || !numEl || !descEl) return;
+
+        pill.classList.remove('completed', 'active');
+        pill.removeAttribute('aria-current');
+
+        if (st.done) {
+          pill.classList.add('completed');
+          numEl.innerHTML = '✓<span class="sr-only"> (Completado)</span>';
+          descEl.textContent = st.doneDesc;
+        } else {
+          descEl.textContent = st.pendingDesc;
+          if (!firstIncompleteFound) {
+            firstIncompleteFound = true;
+            pill.classList.add('active');
+            pill.setAttribute('aria-current', 'step');
+            numEl.innerHTML = `${st.num}<span class="sr-only"> (Paso actual)</span>`;
+          } else {
+            numEl.textContent = String(st.num);
+          }
+        }
+      });
     }
 
     function renderStep1Onboarding(s) {
@@ -584,6 +721,7 @@
         }
         bannerText.innerHTML = `✅ Envío configurado: <strong>${escapeHtml(label)}</strong> ${detail ? `<span class="status-banner-sub">${escapeHtml(detail)}</span>` : ''}`;
       }
+      updateStepper();
     }
 
     function applySettingsToForm(s) {
@@ -697,6 +835,8 @@
         qrBadge.className = 'badge err';
         qrBadge.textContent = 'Desconectado';
       }
+      currentConnectionState = 'offline';
+      updateStepper();
     }
 
     function applyStatusUpdate(data) {
@@ -749,6 +889,8 @@
         }
       }
       lastConnectionState = c.state;
+      currentConnectionState = c.state;
+      updateStepper();
 
       const waReconnectBtn = document.getElementById('wa-reconnect-btn');
       const waUnlinkBtn = document.getElementById('wa-unlink-btn');
@@ -827,9 +969,12 @@
         if (!res.ok) {
           const err = await res.json().catch(() => ({}));
           box.innerHTML = `<p class="meta" style="color:var(--err,#f87171);">${escapeHtml(err.error || 'Error al cargar las reglas de seguimiento.')}</p>`;
+          updateStepper();
           return;
         }
         const rules = await res.json();
+        currentRules = Array.isArray(rules) ? rules : [];
+        updateStepper();
         if (!rules.length) {
           box.innerHTML = '<p class="meta">Aún no has añadido ningún grupo. Empieza en el Paso 2.</p>';
           return;
@@ -848,47 +993,47 @@
                 : '<span class="badge warn" style="padding:2px 8px;font-size:0.75rem;">Pausada</span>'}
             </div>
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-              <button type="button" class="secondary" data-action="toggle" data-id="${escapeHtml(r.id)}" style="margin-top:0;padding:5px 10px;font-size:0.78rem;">
+              <button type="button" class="secondary" data-action="toggle" data-id="${escapeHtml(r.id)}" aria-label="${r.enabled ? 'Pausar' : 'Reanudar'} regla para ${escapeHtml(r.group_name)}" style="margin-top:0;padding:5px 10px;font-size:0.78rem;">
                 ${r.enabled ? 'Pausar' : 'Reanudar'}
               </button>
-              <button type="button" class="secondary" data-action="edit" data-id="${escapeHtml(r.id)}" style="margin-top:0;padding:5px 10px;font-size:0.78rem;">
+              <button type="button" class="secondary" data-action="edit" data-id="${escapeHtml(r.id)}" aria-label="Editar regla para ${escapeHtml(r.group_name)}" style="margin-top:0;padding:5px 10px;font-size:0.78rem;">
                 Editar
               </button>
-              <button type="button" class="danger" data-action="delete" data-id="${escapeHtml(r.id)}">Eliminar</button>
+              <button type="button" class="danger" data-action="delete" data-id="${escapeHtml(r.id)}" aria-label="Eliminar regla para ${escapeHtml(r.group_name)}">Eliminar</button>
             </div>
           </div>
           <div class="meta">${destLabel} · Repaso diario: ${String(r.digest_hour).padStart(2,'0')}:${String(r.digest_minute).padStart(2,'0')}</div>
           <div class="meta">Criterio: ${escapeHtml(r.tracking_description)}</div>
           <div class="actions">
-            <button type="button" class="secondary" data-action="sim-preview" data-id="${escapeHtml(r.id)}">Simular encuesta (solo vista)</button>
-            <button type="button" class="info" data-action="sim-email" data-id="${escapeHtml(r.id)}">Simular encuesta y enviar alerta real</button>
-            <button type="button" class="secondary" data-action="dry-run" data-id="${escapeHtml(r.id)}">Vista previa 24h (sin enviar)</button>
-            <button type="button" data-action="live-run" data-id="${escapeHtml(r.id)}">Ejecutar repaso de últimas 24h</button>
+            <button type="button" class="secondary" data-action="sim-preview" data-id="${escapeHtml(r.id)}" aria-label="Simular encuesta para ${escapeHtml(r.group_name)} (solo vista)">Simular encuesta (solo vista)</button>
+            <button type="button" class="info" data-action="sim-email" data-id="${escapeHtml(r.id)}" aria-label="Simular encuesta y enviar alerta para ${escapeHtml(r.group_name)}">Simular encuesta y enviar alerta real</button>
+            <button type="button" class="secondary" data-action="dry-run" data-id="${escapeHtml(r.id)}" aria-label="Vista previa 24h para ${escapeHtml(r.group_name)}">Vista previa 24h (sin enviar)</button>
+            <button type="button" data-action="live-run" data-id="${escapeHtml(r.id)}" aria-label="Ejecutar repaso de 24h para ${escapeHtml(r.group_name)}">Ejecutar repaso de últimas 24h</button>
           </div>
 
           <div id="rule-edit-${escapeHtml(r.id)}" class="hidden" style="margin-top:14px;padding-top:14px;border-top:1px solid var(--border);">
             <form class="rule-edit-form" data-id="${escapeHtml(r.id)}">
               <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px;">
                 <div>
-                  <label style="font-size:0.8rem;">Nombre del grupo</label>
-                  <input type="text" name="group_name" value="${escapeHtml(r.group_name)}" required style="width:100%;font-size:0.85rem;" />
+                  <label for="rule-edit-group-${escapeHtml(r.id)}" style="font-size:0.8rem;">Nombre del grupo</label>
+                  <input type="text" id="rule-edit-group-${escapeHtml(r.id)}" name="group_name" value="${escapeHtml(r.group_name)}" required style="width:100%;font-size:0.85rem;" />
                 </div>
                 <div>
-                  <label style="font-size:0.8rem;">Correo destino (opcional para push)</label>
-                  <input type="email" name="recipient_email" value="${escapeHtml(r.recipient_email || '')}" placeholder="tu@gmail.com" style="width:100%;font-size:0.85rem;" />
+                  <label for="rule-edit-email-${escapeHtml(r.id)}" style="font-size:0.8rem;">Correo destino (opcional para push)</label>
+                  <input type="email" id="rule-edit-email-${escapeHtml(r.id)}" name="recipient_email" value="${escapeHtml(r.recipient_email || '')}" placeholder="tu@gmail.com" style="width:100%;font-size:0.85rem;" />
                 </div>
                 <div>
-                  <label style="font-size:0.8rem;">Hora del repaso diario</label>
-                  <input type="time" name="digest_time" value="${String(r.digest_hour).padStart(2,'0')}:${String(r.digest_minute).padStart(2,'0')}" required style="width:100%;font-size:0.85rem;" />
+                  <label for="rule-edit-time-${escapeHtml(r.id)}" style="font-size:0.8rem;">Hora del repaso diario</label>
+                  <input type="time" id="rule-edit-time-${escapeHtml(r.id)}" name="digest_time" value="${String(r.digest_hour).padStart(2,'0')}:${String(r.digest_minute).padStart(2,'0')}" required style="width:100%;font-size:0.85rem;" />
                 </div>
               </div>
               <div style="margin-top:10px;">
-                <label style="font-size:0.8rem;">¿Qué quieres que detecte?</label>
-                <textarea name="tracking_description" required style="width:100%;font-size:0.85rem;min-height:55px;">${escapeHtml(r.tracking_description)}</textarea>
+                <label for="rule-edit-desc-${escapeHtml(r.id)}" style="font-size:0.8rem;">¿Qué quieres que detecte?</label>
+                <textarea id="rule-edit-desc-${escapeHtml(r.id)}" name="tracking_description" required style="width:100%;font-size:0.85rem;min-height:55px;">${escapeHtml(r.tracking_description)}</textarea>
               </div>
               <div style="margin-top:8px;display:flex;align-items:center;gap:8px;">
-                <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:0.84rem;color:var(--text);">
-                  <input type="checkbox" name="enabled" ${r.enabled ? 'checked' : ''} style="accent-color:var(--primary);width:auto;margin:0;" />
+                <label for="rule-edit-enabled-${escapeHtml(r.id)}" style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:0.84rem;color:var(--text);">
+                  <input type="checkbox" id="rule-edit-enabled-${escapeHtml(r.id)}" name="enabled" ${r.enabled ? 'checked' : ''} style="accent-color:var(--primary);width:auto;margin:0;" />
                   <span>Regla activa</span>
                 </label>
               </div>
@@ -904,6 +1049,7 @@
       }).join('');
       } catch (e) {
         box.innerHTML = '<p class="meta" style="color:var(--err,#f87171);">Error de conexión al cargar las reglas de seguimiento.</p>';
+        updateStepper();
       }
     }
 
@@ -1003,9 +1149,12 @@
         if (!res.ok) {
           const err = await res.json().catch(() => ({}));
           box.innerHTML = `<p class="meta" style="color:var(--err,#f87171);">${escapeHtml(err.error || 'Error al cargar el historial de repasos.')}</p>`;
+          updateStepper();
           return;
         }
         const logs = await res.json();
+        currentLogsCount = Array.isArray(logs) ? logs.length : 0;
+        updateStepper();
         if (!logs.length) {
           box.innerHTML = '<p class="meta">Todavía no se ha ejecutado ningún repaso.</p>';
           return;
@@ -1019,6 +1168,7 @@
         `).join('');
       } catch (e) {
         box.innerHTML = '<p class="meta" style="color:var(--err,#f87171);">Error de conexión al cargar el historial de repasos.</p>';
+        updateStepper();
       }
     }
 
