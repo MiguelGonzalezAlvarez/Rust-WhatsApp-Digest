@@ -3728,6 +3728,7 @@ dependencies = [
  "objc2-app-kit",
  "objc2-foundation",
  "open",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
