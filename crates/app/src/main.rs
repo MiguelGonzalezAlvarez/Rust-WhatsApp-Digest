@@ -1,4 +1,5 @@
 mod autostart;
+mod instance;
 mod server;
 mod tray;
 
@@ -90,13 +91,6 @@ fn main() -> Result<()> {
         }
     }
 
-    let storage = Storage::open(&app_db)?;
-    let autostart = Arc::new(OsAutostartManager::new(
-        cli.server,
-        cli.port,
-        explicit_data_dir,
-    ));
-
     let auth_token = cli
         .auth_token
         .as_ref()
@@ -139,7 +133,44 @@ fn main() -> Result<()> {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let (status_rx, mut server_handle, scheduler_handle, bridge_handle) = rt.block_on(async {
+    let running = rt.block_on(async {
+        let listener = match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => listener,
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && !cli.server => {
+                match instance::probe_existing_instance(cli.port, auth_token.as_deref()).await {
+                    instance::ExistingInstanceProbe::ExistingInstance => {
+                        info!(
+                            "An existing whatsapp-digest instance is already running on port {}.",
+                            cli.port
+                        );
+                        if !cli.no_browser {
+                            info!("Opening browser to {browser_url}");
+                            let _ = open::that(&browser_url);
+                        }
+                        return Ok(None);
+                    }
+                    instance::ExistingInstanceProbe::OtherProcess(detail) => {
+                        let err_msg = instance::format_port_conflict_error(cli.port, Some(&detail));
+                        error!("{err_msg}");
+                        anyhow::bail!("{err_msg}");
+                    }
+                }
+            }
+            Err(err) => {
+                if cli.server {
+                    error!("Failed to bind server address {}: {}", addr, err);
+                }
+                return Err(err.into());
+            }
+        };
+
+        let storage = Storage::open(&app_db)?;
+        let autostart = Arc::new(OsAutostartManager::new(
+            cli.server,
+            cli.port,
+            explicit_data_dir,
+        ));
+
         let bridge = WhatsAppBridge::new();
         let bridge_handle = bridge.spawn(wa_session_db, storage.clone(), shutdown_rx.clone());
         let status_rx = bridge.subscribe_status();
@@ -159,7 +190,6 @@ fn main() -> Result<()> {
             auth_token,
         });
 
-        let listener = tokio::net::TcpListener::bind(addr).await?;
         let mut server_shutdown_rx = shutdown_rx.clone();
         let server_exit_tx = shutdown_tx.clone();
 
@@ -186,8 +216,17 @@ fn main() -> Result<()> {
             res
         });
 
-        Ok::<_, anyhow::Error>((status_rx, server_handle, scheduler_handle, bridge_handle))
+        Ok::<_, anyhow::Error>(Some((
+            status_rx,
+            server_handle,
+            scheduler_handle,
+            bridge_handle,
+        )))
     })?;
+
+    let Some((status_rx, mut server_handle, scheduler_handle, bridge_handle)) = running else {
+        return Ok(());
+    };
 
     info!("Rust-WhatsApp-Digest listening on http://{addr}");
     info!("Data directory: {}", data_dir.display());
