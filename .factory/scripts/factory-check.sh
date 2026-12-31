@@ -24,7 +24,7 @@ fi
 # 2. Fail if any tracked file matches common API key / token prefixes.
 # Exclude this script itself so the regex definitions do not self-trigger,
 # and allow explicit synthetic test fixtures prefixed with 're_test_'.
-SECRET_REGEX='re_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{30,}|gho_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}'
+SECRET_REGEX='re_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{30,}|gho_[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xsmtpsib-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{20,}|BEGIN .* PRIVATE KEY'
 secret_hits="$(git grep -n -E "$SECRET_REGEX" -- . ':!.factory/scripts/factory-check.sh' | grep -vE 're_test_[A-Za-z0-9_]+' || true)"
 if [[ -n "$secret_hits" ]]; then
   echo "ERROR: Potential hardcoded secret detected in tracked files:" >&2

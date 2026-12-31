@@ -16,6 +16,7 @@ Diseñada como un proyecto open-source operado bajo el enfoque de **AI Software 
   - Las **encuestas nativas de WhatsApp** se detectan directamente por protocolo sin gastar IA.
   - Solo si hay conversación real se envía una transcripción compactada a un modelo ligero (**Gemini Flash**, **Ollama local** o cualquier endpoint compatible con OpenAI).
 - **100% Rust nativo:** Basado en `whatsapp-rust` (protocolo Multi-Device cifrado de extremo a extremo) + SQLite integrado + envío SMTP con `lettre`. Sin Electron ni navegador oculto.
+- **Bandeja del sistema y autoarranque:** Integración nativa con la bandeja del sistema (Linux D-Bus, Windows y macOS) con indicador de estado en vivo y menú rápido, además de soporte para autoarranque al iniciar sesión en el escritorio (`auto-launch`).
 - **Privacidad local:** Solo guarda mensajes de los grupos que tú hayas configurado explícitamente.
 - **Listo para crecer:** Núcleo desacoplado (`crates/core`) preparado para futuras versiones móviles (UniFFI / Tauri Mobile) y despliegue 24/7 en servidor con `Docker` (`--server --no-browser`).
 
@@ -28,6 +29,7 @@ Rust-WhatsApp-Digest/
 ├── crates/
 │   ├── core/          # Lógica pura en Rust (SQLite, filtro 0-tokens, IA, SMTP, whatsapp-rust, scheduler)
 │   └── app/           # Binario de escritorio/servidor + UI web local con QR en vivo
+├── contrib/           # Unidad de servicio systemd para Linux (whatsapp-digest.service)
 ├── .factory/          # AI Software Factory (manual, POLICY.md, ADRs, learnings, prompts, preflight & gates)
 ├── .github/           # CI en Rust + templates de Intake y Review
 ├── .env.example       # Plantilla segura de variables RWD_SMTP_* (copiar a .env, nunca commitear)
@@ -67,10 +69,25 @@ En el **Paso 1** (o en **Paso 4 → Ajustes avanzados**) puedes cambiar de canal
 - **Gmail (Contraseña de aplicación):** `smtp.gmail.com`, puerto `587` (crea una clave de 16 letras en `myaccount.google.com/apppasswords`).
 - **SMTP personalizado o Ambos (Email + Push ntfy):** configurable desde el desplegable de canal.
 
-### Modo demonio silencioso (sin abrir navegador)
+### Modo demonio silencioso y opciones de ejecución
 ```bash
-cargo run --release --bin whatsapp-digest -- --no-browser
+cargo run --release --bin whatsapp-digest -- --no-browser --no-tray
 ```
+- `--no-browser`: no abrir automáticamente el navegador al arrancar.
+- `--no-tray`: desactivar el icono en la bandeja del sistema (recomendado para entornos headless o servidores sin GUI).
+- `--data-dir <DIR>`: ruta personalizada para almacenar las bases de datos SQLite (`digest.db`, `whatsapp_session.db`). Por defecto utiliza la ruta estándar de la plataforma (`~/.config/rust-whatsapp-digest` en Linux).
+- `--port <PORT>`: puerto HTTP local para el panel y emparejamiento (por defecto `3742`).
+
+### Servicio systemd en Linux (arranque en segundo plano desatendido)
+Para ejecutar `whatsapp-digest` como servicio de usuario permanente con inicio automático:
+```bash
+mkdir -p ~/.config/systemd/user
+cp contrib/whatsapp-digest.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now whatsapp-digest.service
+```
+El archivo de servicio [`contrib/whatsapp-digest.service`](./contrib/whatsapp-digest.service) ejecuta el binario con `--no-browser --no-tray`, aislamiento seguro (`NoNewPrivileges=yes`, `PrivateTmp=yes`) y carga opcional de variables de entorno desde `~/.config/rust-whatsapp-digest/env` o `.env`.
+
 
 ### Modo servidor 24/7 con Docker y seguridad por token
 ```bash
