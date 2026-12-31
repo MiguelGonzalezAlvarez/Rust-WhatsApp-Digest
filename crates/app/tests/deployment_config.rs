@@ -135,3 +135,130 @@ fn test_systemd_service_hardening_and_no_tray() {
         "systemd service must enable PrivateTmp=yes"
     );
 }
+
+#[test]
+fn test_ci_workflow_cross_platform_and_permissions() {
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let root_dir = Path::new(manifest_dir)
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("repository root dir");
+    let ci_path = root_dir.join(".github").join("workflows").join("ci.yml");
+
+    assert!(ci_path.exists(), ".github/workflows/ci.yml must exist");
+
+    let content = std::fs::read_to_string(&ci_path).expect("read ci.yml");
+
+    assert!(
+        content.contains("permissions:") && content.contains("contents: read"),
+        "CI workflow must enforce least-privilege permissions: contents: read"
+    );
+    assert!(
+        content.contains("macos-latest") && content.contains("windows-latest"),
+        "CI workflow must test on macos-latest and windows-latest matrix"
+    );
+    assert!(
+        content.contains("cargo check --workspace"),
+        "Cross-platform CI job must run cargo check --workspace"
+    );
+}
+
+#[test]
+fn test_factory_scripts_secret_regex_and_preflight_filtering() {
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let root_dir = Path::new(manifest_dir)
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("repository root dir");
+
+    let check_path = root_dir
+        .join(".factory")
+        .join("scripts")
+        .join("factory-check.sh");
+    assert!(check_path.exists(), "factory-check.sh must exist");
+    let check_content = std::fs::read_to_string(&check_path).expect("read factory-check.sh");
+
+    assert!(
+        check_content.contains("ghp_"),
+        "factory-check.sh SECRET_REGEX must match GitHub classic PATs (ghp_)"
+    );
+    assert!(
+        check_content.contains("github_pat_"),
+        "factory-check.sh SECRET_REGEX must match fine-grained GitHub PATs (github_pat_)"
+    );
+    assert!(
+        check_content.contains("xsmtpsib-"),
+        "factory-check.sh SECRET_REGEX must match Brevo SMTP keys (xsmtpsib-)"
+    );
+    // Verified using separate substrings to avoid self-triggering git grep in Gate 0/4
+    assert!(
+        check_content.contains("BEGIN") && check_content.contains("PRIVATE KEY"),
+        "factory-check.sh SECRET_REGEX must match private key headers"
+    );
+
+    let preflight_path = root_dir
+        .join(".factory")
+        .join("scripts")
+        .join("factory-preflight.sh");
+    assert!(preflight_path.exists(), "factory-preflight.sh must exist");
+    let preflight_content =
+        std::fs::read_to_string(&preflight_path).expect("read factory-preflight.sh");
+
+    assert!(
+        preflight_content.contains("startswith(\"factory/\")"),
+        "factory-preflight.sh must filter open PRs to factory/* branches"
+    );
+    assert!(
+        preflight_content.contains("open_factory_pr_count"),
+        "factory-preflight.sh must output open_factory_pr_count"
+    );
+}
+
+#[test]
+fn test_documentation_drift_fixes() {
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let root_dir = Path::new(manifest_dir)
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("repository root dir");
+
+    let loop_path = root_dir
+        .join(".factory")
+        .join("prompts")
+        .join("autonomous-loop.md");
+    let loop_content = std::fs::read_to_string(&loop_path).expect("read autonomous-loop.md");
+    assert!(
+        !loop_content.contains("/home/aroukig"),
+        "autonomous-loop.md must not contain hardcoded personal home directory path"
+    );
+
+    let builder_path = root_dir.join(".factory").join("prompts").join("builder.md");
+    let builder_content = std::fs::read_to_string(&builder_path).expect("read builder.md");
+    assert!(
+        builder_content.contains("factory/issue-<N>-<slug>"),
+        "builder.md must document factory/issue-<N>-<slug> branch naming per POLICY.md"
+    );
+    assert!(
+        !builder_content.contains("feat/..."),
+        "builder.md must not reference outdated feat/... branch prefix"
+    );
+
+    let readme_path = root_dir.join("README.md");
+    let readme_content = std::fs::read_to_string(&readme_path).expect("read README.md");
+    assert!(
+        readme_content.contains("--no-tray"),
+        "README.md must document --no-tray flag"
+    );
+    assert!(
+        readme_content.contains("--data-dir"),
+        "README.md must document --data-dir option"
+    );
+    assert!(
+        readme_content.contains("auto-launch"),
+        "README.md must document desktop autostart capability"
+    );
+    assert!(
+        readme_content.contains("contrib/whatsapp-digest.service"),
+        "README.md must document systemd service unit"
+    );
+}

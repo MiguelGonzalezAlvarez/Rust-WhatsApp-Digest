@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -21,3 +24,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run AI Software Factory quality gates
         run: bash .factory/scripts/factory-check.sh
+
+  cross-platform-check:
+    name: Cross-Platform Compile Check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Cargo check workspace
+        run: cargo check --workspace

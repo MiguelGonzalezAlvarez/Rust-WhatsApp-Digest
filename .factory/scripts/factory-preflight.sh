@@ -43,7 +43,8 @@ fi
 git fetch --prune origin
 
 branch="$(git rev-parse --abbrev-ref HEAD)"
-open_pr_count="$(gh pr list --state open --json number --jq 'length')"
+open_factory_pr_count="$(gh pr list --state open --json headRefName --jq '[.[] | select(.headRefName | startswith("factory/"))] | length')"
+open_pr_count="$open_factory_pr_count"
 
 # Find oldest open issue in stage:intake, stage:triage, or stage:planning (excluding stage:blocked).
 next_issue_json="$(gh issue list --state open --limit 100 --json number,title,labels --jq '
@@ -73,6 +74,7 @@ cat <<EOF
   "tracked_dirty": false,
   "env_tracked": false,
   "open_pr_count": ${open_pr_count},
+  "open_factory_pr_count": ${open_factory_pr_count},
   "next_eligible_issue": ${next_issue_json}
 }
 EOF
