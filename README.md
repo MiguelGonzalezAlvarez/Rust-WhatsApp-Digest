@@ -43,10 +43,17 @@ Rust-WhatsApp-Digest/
 
 ## 🚀 Inicio Rápido (PC en segundo plano)
 
-### Requisitos
-- [Rust (stable)](https://rustup.rs/)
+### Opción A — Binario precompilado (Recomendado)
+Descarga el ejecutable para tu sistema operativo desde [GitHub Releases](https://github.com/MiguelGonzalezAlvarez/Rust-WhatsApp-Digest/releases):
+- **Linux (x86_64):** `whatsapp-digest-v*-x86_64-unknown-linux-gnu.tar.gz`
+- **macOS Apple Silicon (M1/M2/M3):** `whatsapp-digest-v*-aarch64-apple-darwin.tar.gz`
+- **macOS Intel (x86_64):** `whatsapp-digest-v*-x86_64-apple-darwin.tar.gz`
+- **Windows (x86_64):** `whatsapp-digest-v*-x86_64-pc-windows-msvc.zip`
 
-### Ejecutar localmente
+Descomprime el archivo y abre `whatsapp-digest` (`whatsapp-digest.exe` en Windows).
+
+### Opción B — Compilar desde código fuente
+Si dispones de la cadena de herramientas de [Rust (stable)](https://rustup.rs/):
 ```bash
 cargo run --release --bin whatsapp-digest
 ```
@@ -104,6 +111,47 @@ Para despliegues 24/7 en VPS / Docker, copia [`.env.example`](./.env.example) a 
    - `RWD_SMTP_USERNAME`
    - `RWD_SMTP_PASSWORD`
    - `RWD_SMTP_FROM`
+
+---
+
+## 💾 Respaldo y Restauración de Datos (Backup & Restore)
+
+Toda la configuración de usuario, reglas activas y claves de sesión de WhatsApp se almacenan localmente en SQLite dentro del directorio de datos de la aplicación (`data_dir`):
+- **Linux:** `~/.config/rust-whatsapp-digest/`
+- **Windows:** `%APPDATA%\rust-whatsapp-digest\` (ej. `C:\Users\<Usuario>\AppData\Roaming\rust-whatsapp-digest\`)
+- **macOS:** `~/Library/Application Support/rust-whatsapp-digest/`
+- *(O la ruta indicada mediante el argumento `--data-dir <DIR>`)*
+
+### Archivos de la base de datos
+1. **`digest.db`:** Almacena la configuración general (`app_settings`), las reglas de grupos (`watch_rules`), el historial de resúmenes diarios (`digest_logs`) y los grupos conocidos (`known_groups`).
+2. **`whatsapp_session.db`:** Almacena las credenciales criptográficas de la sesión Multi-Device vinculada con WhatsApp. **Conservar este archivo evita tener que volver a escanear el código QR al migrar o reiniciar el servicio.**
+
+### Procedimiento seguro de respaldo (Backup)
+1. **Detener el demonio o servicio:** Para garantizar que todas las transacciones en modo SQLite WAL (`-wal` / `-shm`) se vuelquen íntegramente a disco sin riesgo de corrupción:
+   ```bash
+   # Si usas el servicio systemd en Linux:
+   systemctl --user stop whatsapp-digest.service
+
+   # Si usas Docker:
+   docker compose down
+
+   # Si se ejecuta en escritorio, cierra la app desde el icono de la bandeja o detén el proceso en terminal (Ctrl+C).
+   ```
+2. **Copiar o empaquetar el directorio de datos:**
+   ```bash
+   # Ejemplo en Linux / macOS:
+   tar -czf whatsapp-digest-backup-$(date +%Y%m%d).tar.gz -C ~/.config/rust-whatsapp-digest .
+   ```
+
+### Procedimiento de restauración (Restore)
+1. Asegúrate de que no haya ninguna instancia de `whatsapp-digest` en ejecución.
+2. Extrae o copia los archivos de respaldo (`digest.db`, `whatsapp_session.db`) en el directorio de datos de la nueva máquina o entorno.
+3. En entornos Unix/Linux, preserva los permisos de seguridad restringidos recomendados por la aplicación:
+   ```bash
+   chmod 700 ~/.config/rust-whatsapp-digest
+   chmod 600 ~/.config/rust-whatsapp-digest/*.db
+   ```
+4. Inicia la aplicación o servicio. Tu sesión de WhatsApp, reglas y ajustes se reanudarán inmediatamente sin necesidad de volver a vincular el teléfono.
 
 ---
 

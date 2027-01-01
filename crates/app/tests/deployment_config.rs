@@ -262,3 +262,95 @@ fn test_documentation_drift_fixes() {
         "README.md must document systemd service unit"
     );
 }
+
+#[test]
+fn test_release_workflow_structure_and_permissions() {
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let root_dir = Path::new(manifest_dir)
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("repository root dir");
+    let release_path = root_dir
+        .join(".github")
+        .join("workflows")
+        .join("release.yml");
+
+    assert!(
+        release_path.exists(),
+        ".github/workflows/release.yml must exist"
+    );
+
+    let content = std::fs::read_to_string(&release_path).expect("read release.yml");
+
+    assert!(
+        content.contains("tags:") && content.contains("- 'v*'"),
+        "Release workflow must trigger on push tags v*"
+    );
+    assert!(
+        content.contains("permissions:") && content.contains("contents: write"),
+        "Release workflow must declare permissions: contents: write"
+    );
+    assert!(
+        content.contains("x86_64-unknown-linux-gnu"),
+        "Release workflow must target x86_64 Linux"
+    );
+    assert!(
+        content.contains("aarch64-apple-darwin"),
+        "Release workflow must target aarch64 Apple Silicon macOS"
+    );
+    assert!(
+        content.contains("x86_64-apple-darwin"),
+        "Release workflow must target x86_64 Intel macOS"
+    );
+    assert!(
+        content.contains("x86_64-pc-windows-msvc"),
+        "Release workflow must target x86_64 Windows"
+    );
+    assert!(
+        content.contains(".tar.gz") && content.contains(".zip"),
+        "Release workflow must package archives (.tar.gz for Unix and .zip for Windows)"
+    );
+    assert!(
+        content.contains(".sha256"),
+        "Release workflow must generate SHA256 checksums"
+    );
+    assert!(
+        content.contains("action-gh-release"),
+        "Release workflow must use action-gh-release to publish release assets"
+    );
+}
+
+#[test]
+fn test_readme_data_backup_and_prebuilt_binaries() {
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let root_dir = Path::new(manifest_dir)
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("repository root dir");
+
+    let readme_path = root_dir.join("README.md");
+    let readme_content = std::fs::read_to_string(&readme_path).expect("read README.md");
+
+    assert!(
+        readme_content.contains("releases") || readme_content.contains("Releases"),
+        "README.md must reference prebuilt binary releases"
+    );
+    assert!(
+        readme_content.contains("x86_64-unknown-linux-gnu")
+            && readme_content.contains("aarch64-apple-darwin")
+            && readme_content.contains("x86_64-pc-windows-msvc"),
+        "README.md must list prebuilt assets for Linux, macOS and Windows"
+    );
+    assert!(
+        readme_content.contains("digest.db") && readme_content.contains("whatsapp_session.db"),
+        "README.md must document digest.db and whatsapp_session.db"
+    );
+    assert!(
+        readme_content.contains("Backup & Restore") || readme_content.contains("Respaldo"),
+        "README.md must have a Backup & Restore section"
+    );
+    assert!(
+        readme_content.contains("chmod 700") && readme_content.contains("chmod 600"),
+        "README.md must document secure file permissions for backup restoration"
+    );
+}
